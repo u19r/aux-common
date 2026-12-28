@@ -31,6 +31,7 @@ pub use client::{
     CachedResponse, HttpClient, HttpClientBuilder, HttpRequestBuilder, Transport, TransportFuture,
     method_telemetry_label,
 };
+pub use constants::RESERVED_IP_RANGES;
 pub use error::{HttpRequestDispatchStatus, HttpRequestError, HttpRequestErrorKind, Result};
 pub use oauth::{
     OAuthAuthorizationCodeRequest, OAuthRefreshTokenRequest, OAuthRevocationEndpoint,

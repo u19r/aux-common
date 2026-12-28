@@ -17,8 +17,10 @@ type LoadMap<K, V, E> = Arc<Mutex<HashMap<K, (LoadChannel<V, E>, RefreshPriority
 /// Bounded per-key fetch ownership. Results live only through completion;
 /// callers own value residence, negative caching, and source freshness.
 ///
-/// Cancellation of the leader cancels its current subscribers. A later caller
-/// may retry. Cancellation of a subscriber does not cancel the leader.
+/// A leader that is dropped or panics before it completes gives its current
+/// subscribers [`SharedLoadError::Cancelled`]; each may fetch again, and the
+/// first becomes the new leader. Cancellation of a subscriber does not cancel
+/// the leader.
 pub struct SharedLoad<K, V, E> {
     flights: LoadMap<K, V, E>,
     waiters: Arc<Semaphore>,

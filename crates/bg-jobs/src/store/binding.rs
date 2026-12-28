@@ -12,8 +12,7 @@ impl StoreTransaction {
     /// delete 3, or effect receipt clear 4. Each key and value starts with
     /// its unsigned 32-bit big-endian byte length. A clear is its namespace
     /// (length-prefixed), then the 16-byte job id and the 16-byte execution
-    /// id. Version 3 added tag 4. Construction validates these encoding
-    /// bounds.
+    /// id. Construction validates these encoding bounds.
     ///
     /// Operation IDs and caller limits are excluded: neither changes the
     /// transaction's effects. The digest permits compact reuse detection

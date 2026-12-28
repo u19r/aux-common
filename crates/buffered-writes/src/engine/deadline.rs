@@ -88,13 +88,20 @@ impl<T: Send + Sync + 'static> Engine<T> {
         deadline: Deadline,
         operation: impl FnOnce() -> F,
     ) -> Option<F::Output> {
-        let mut operation = pin!(async move { operation().await });
+        // Construct the operation only after the initial deadline check.
+        // Ready operations never subscribe to drain changes or arm a timer.
+        let is_expired = || {
+            self.drain_deadline
+                .constrain(deadline, self.cfg.clock.now_instant())
+                .is_expired_at(self.cfg.clock.now_instant())
+        };
+        if is_expired() {
+            return None;
+        }
+        let mut operation = pin!(operation());
         let mut pending = None;
         poll_fn(|context| {
-            let effective = self
-                .drain_deadline
-                .constrain(deadline, self.cfg.clock.now_instant());
-            if effective.is_expired_at(self.cfg.clock.now_instant()) {
+            if pending.is_some() && is_expired() {
                 return Poll::Ready(None);
             }
             if let Poll::Ready(output) = operation.as_mut().poll(context) {

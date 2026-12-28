@@ -15,6 +15,8 @@ mod codec_tests;
 mod recovery_tests;
 #[cfg(test)]
 mod reservation_tests;
+#[cfg(test)]
+mod takeover_tests;
 
 pub(crate) use constants::COMMIT_WORST_CASE_STORE_OPERATIONS;
 pub(crate) use state::CommitJournal;

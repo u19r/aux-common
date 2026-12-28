@@ -28,6 +28,7 @@ pub(super) struct ReservedCandidate {
     pub(super) permit: FairPermit,
     pub(super) candidate: Candidate,
     pub(super) payload_bytes: usize,
+    pub(super) store_operations: u32,
 }
 
 pub(super) struct CandidateStarter<'a, S: JobStore> {
@@ -39,7 +40,6 @@ pub(super) struct CandidateStarter<'a, S: JobStore> {
     pub(super) eligible_ids: &'a BTreeSet<JobId>,
     pub(super) operation_budget: &'a mut OperationBudget,
     pub(super) active_payload_bytes: usize,
-    pub(super) has_active: bool,
 }
 
 impl<S: JobStore> CandidateStarter<'_, S> {
@@ -54,7 +54,6 @@ impl<S: JobStore> CandidateStarter<'_, S> {
         let payload_bytes = candidate.record.payload.total_length as usize;
         if self.active_payload_bytes.saturating_add(payload_bytes)
             > self.request.max_payload_bytes_in_flight().get()
-            && self.has_active
         {
             self.system
                 .observe(crate::observer::JobEvent::CapacityLimited {
@@ -79,6 +78,7 @@ impl<S: JobStore> CandidateStarter<'_, S> {
             permit,
             candidate,
             payload_bytes,
+            store_operations: candidate_operations,
         }))
     }
 
@@ -160,15 +160,19 @@ impl<S: JobStore> CandidateStarter<'_, S> {
                 matches!(&candidate.record.state, JobState::Leased(lease) if lease.expires_at <= self.now)
             })
         }).collect();
-        let eligible = if recovering.is_empty() {
-            self.eligible_ids
-        } else {
-            &recovering
+        let selected = match recovering.is_empty() {
+            true => Ok(None),
+            false => self.owner.select_next_due_in(self.now, &recovering),
         };
-        let permit = match self.owner.select_next_due_in(self.now, eligible) {
+        // A lease that cannot be selected must not hold back the other work.
+        let selected = match selected {
+            Ok(None) => self.owner.select_next_due_in(self.now, self.eligible_ids),
+            selected => selected,
+        };
+        let permit = match selected {
             Ok(Some(permit)) => permit,
             Ok(None) => {
-                self.observe_idle_selection(eligible);
+                self.observe_idle_selection(self.eligible_ids);
                 return Ok(Err(CandidateStartStatus::Idle));
             }
             Err(_) => {

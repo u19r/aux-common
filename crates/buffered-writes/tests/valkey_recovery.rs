@@ -420,25 +420,16 @@ async fn given_unsupported_remote_format_when_read_then_reject_without_replacing
         .await
         .unwrap();
     let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let mut previous = state.clone();
-    previous["version"] = serde_json::json!(1);
+    let mut unknown_zero = state.clone();
+    unknown_zero["version"] = serde_json::json!(0);
+    let mut unknown_next = state.clone();
+    unknown_next["version"] = serde_json::json!(2);
     let mut foreign = state.clone();
     foreign["namespace"] = serde_json::json!("other/v1");
-    let mut previous_v2 = state.clone();
-    previous_v2["version"] = serde_json::json!(2);
-    let mut previous_v3 = state.clone();
-    previous_v3["version"] = serde_json::json!(3);
-    let mut previous_v5 = state.clone();
-    previous_v5["version"] = serde_json::json!(5);
-    let mut previous_v4 = state.clone();
-    previous_v4["version"] = serde_json::json!(4);
     for old in [
         serde_json::to_vec(&state["state"]).unwrap(),
-        serde_json::to_vec(&previous).unwrap(),
-        serde_json::to_vec(&previous_v2).unwrap(),
-        serde_json::to_vec(&previous_v3).unwrap(),
-        serde_json::to_vec(&previous_v4).unwrap(),
-        serde_json::to_vec(&previous_v5).unwrap(),
+        serde_json::to_vec(&unknown_zero).unwrap(),
+        serde_json::to_vec(&unknown_next).unwrap(),
         serde_json::to_vec(&foreign).unwrap(),
     ] {
         let _: () = redis::cmd("SET")
@@ -461,14 +452,7 @@ async fn given_unsupported_remote_format_when_read_then_reject_without_replacing
         .await
         .unwrap();
     let mut metadata: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    for (version, foreign) in [
-        (1, false),
-        (2, false),
-        (3, false),
-        (4, false),
-        (999, false),
-        (5, true),
-    ] {
+    for (version, foreign) in [(0, false), (2, false), (999, false), (1, true)] {
         metadata["version"] = serde_json::json!(version);
         if foreign {
             metadata["namespace"] = serde_json::json!("other/v1");

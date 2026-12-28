@@ -7,9 +7,8 @@ use crate::{
     MAX_PERMISSIONS, MAX_RESOURCE_TYPES, MAX_ROLE_ACTION_REFS, MAX_ROLE_ENTRY_SCOPES,
     MAX_ROLE_PERMISSION_REFS, MAX_ROLES, MAX_SCOPE_MAPPING_INCLUDES, MAX_SCOPE_MAPPING_PERMISSIONS,
     MAX_SCOPE_MAPPINGS, MAX_STEP_UP_RULES, Permission, PermissionActionRef, PermissionId,
-    ResourceType, Role, RoleActionLimit, RoleActionRef, RoleLimitCountScope, RoleLimitCountSource,
-    RoleLimitEnforcementMode, RoleLimitThresholds, RolePermission, Scope, ScopeMappingEntry,
-    StepUpConfig, StepUpRule, ValidationError,
+    ResourceType, Role, RoleActionRef, RolePermission, Scope, ScopeMappingEntry, StepUpConfig,
+    StepUpRule, ValidationError,
     configuration::configuration_model::{
         ActionPatternExpansionCache, expand_action_patterns_shared,
     },
@@ -102,7 +101,6 @@ fn given_wildcard_catalog_identifiers_when_validated_then_catalog_boundary_rejec
         resource_type: "repo*".into(),
         action_name: "read*".into(),
         scopes: vec![Scope::Tenant],
-        limit: None,
     }];
 
     // When validation runs before wildcard expansion is converted to exact
@@ -231,6 +229,108 @@ fn given_empty_entity_fields_when_validated_then_each_entity_reports_its_boundar
 }
 
 #[test]
+fn given_a_role_entry_without_a_scope_when_validated_then_it_is_refused() {
+    // Given a role whose allow and deny entries apply nowhere.
+    let action = || RoleActionRef {
+        resource_type: "repo".into(),
+        action_name: "read".into(),
+        scopes: Vec::new(),
+    };
+    let mut model = base_model();
+    model.roles.push(Role {
+        id: "scopeless".into(),
+        name: "scopeless".into(),
+        description: None,
+        permissions: vec![RolePermission {
+            permission_id: PermissionId::new("repo:read").expect("known permission id"),
+            scopes: Vec::new(),
+        }],
+        actions: vec![action()],
+        not_actions: vec![action()],
+        assignment_policy: permanent_policy_spec(),
+    });
+
+    // When the model is validated, then each entry is named: stored, none of
+    // them would allow or refuse anything.
+    let errors = model.validate().expect_err("a scope is required");
+    for expected in [
+        "roles[].permissions[].scopes",
+        "roles[].actions[].scopes",
+        "roles[].not_actions[].scopes",
+    ] {
+        assert!(
+            errors.iter().any(|error| matches!(
+                error,
+                ValidationError::InvalidFormat { field, .. } if *field == expected
+            )),
+            "{expected}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn given_a_scope_that_no_server_fact_decides_when_parsed_then_it_is_refused() {
+    for undecidable in [
+        "own",
+        "shared",
+        "group",
+        "org_relationship",
+        "group_relationship",
+    ] {
+        let error = undecidable
+            .parse::<Scope>()
+            .expect_err("a stored rule would do nothing");
+        assert!(!error.to_string().contains(undecidable), "{error}");
+    }
+    for scope in [
+        Scope::Tenant,
+        Scope::Org,
+        Scope::Public,
+        Scope::Resource {
+            resource_type: None,
+        },
+        Scope::resource("repo"),
+    ] {
+        assert_eq!(scope.storage_key().parse::<Scope>(), Ok(scope));
+    }
+}
+
+#[test]
+fn given_a_role_entry_that_repeats_a_scope_when_validated_then_the_entry_is_rejected() {
+    let repeated = vec![Scope::Tenant, Scope::Org, Scope::Tenant];
+    let mut in_permission = base_model();
+    in_permission.roles[0].permissions[0].scopes = repeated.clone();
+    let mut in_action = base_model();
+    in_action.roles[0].actions[0].scopes = repeated.clone();
+    let mut in_not_action = base_model();
+    in_not_action.roles[0].not_actions = vec![RoleActionRef {
+        resource_type: "repo".into(),
+        action_name: "read".into(),
+        scopes: repeated,
+    }];
+
+    for (model, expected_field) in [
+        (in_permission, "roles[].permissions[].scopes"),
+        (in_action, "roles[].actions[].scopes"),
+        (in_not_action, "roles[].not_actions[].scopes"),
+    ] {
+        let errors = model.validate().expect_err("a repeated scope is refused");
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [ValidationError::InvalidFormat { field, message }]
+                    if *field == expected_field && message == "must not repeat a scope"
+            ),
+            "{errors:?}"
+        );
+    }
+
+    let mut distinct = base_model();
+    distinct.roles[0].permissions[0].scopes = vec![Scope::Tenant, Scope::Org, Scope::Public];
+    distinct.validate().expect("different scopes are accepted");
+}
+
+#[test]
 fn given_oversized_nested_collections_when_validated_then_each_limit_is_reported() {
     // Given nested action, scope, and permission collections above their
     // contracts.
@@ -250,7 +350,6 @@ fn given_oversized_nested_collections_when_validated_then_each_limit_is_reported
         resource_type: "repo".into(),
         action_name: "read".into(),
         scopes: Vec::new(),
-        limit: None,
     };
     let mut permissions = vec![role_permission(); MAX_ROLE_PERMISSION_REFS + 1];
     permissions[0].scopes = vec![Scope::Tenant; MAX_ROLE_ENTRY_SCOPES + 1];
@@ -612,20 +711,18 @@ fn given_matching_typed_resource_scope_when_validated_then_scope_and_typestate_a
 }
 
 #[test]
-fn given_configuration_without_version_when_deserialized_then_schema_version_defaults() {
-    // Given the minimum JSON shape with the optional version omitted.
+fn given_minimal_configuration_when_round_tripped_then_it_carries_no_version_of_its_own() {
+    // The publication version is the ETag of GET /authz/config (D-147).
     let payload = serde_json::json!({
         "resource_types": [],
         "permissions": [],
         "roles": []
     });
 
-    // When serde loads the customer configuration.
-    let model = serde_json::from_value::<ConfigurationModel>(payload)
-        .expect("omitted version should use the schema default");
+    let model = serde_json::from_value::<ConfigurationModel>(payload).expect("minimal model");
+    let encoded = serde_json::to_value(&model).expect("encoded model");
 
-    // Then forward-compatible configurations start at version one.
-    assert_eq!(model.version, 1);
+    assert!(encoded.get("version").is_none(), "{encoded}");
 }
 
 #[test]
@@ -663,7 +760,6 @@ fn repeated_wildcard_expansion_reuses_the_catalog_match() {
 #[test]
 fn detects_duplicate_step_up_rule_ids() {
     let model = ConfigurationModel {
-        version: 1,
         resource_types: Vec::new(),
         permissions: Vec::new(),
         roles: Vec::new(),
@@ -747,7 +843,6 @@ fn missing_step_up_rule_reference_fails() {
         },
     );
     let model = ConfigurationModel {
-        version: 1,
         resource_types: vec![ResourceType {
             id: "doc".into(),
             name: "doc".into(),
@@ -1094,72 +1189,27 @@ fn wildcard_patterns_in_permission_and_role_actions_are_valid() {
         resource_type: "repo".into(),
         action_name: "wri*".into(),
         scopes: vec![Scope::Tenant],
-        limit: None,
     }];
 
     assert!(model.validate().is_ok());
 }
 
+/// AuxFn enforces capacity through capacity policies only, so a role that asks
+/// for a limit is refused instead of being stored without effect.
 #[test]
-fn given_invalid_role_action_limit_when_validating_configuration_then_configuration_is_rejected() {
-    let mut model = base_model();
-    let mut invalid = RoleActionLimit::try_new(
-        "projects",
-        5,
-        "projects",
-        RoleLimitCountScope::Tenant,
-        RoleLimitCountSource::Capacity,
-        RoleLimitEnforcementMode::Hard,
-        120,
-        RoleLimitThresholds::default(),
-    )
-    .expect("valid limit");
-    invalid.count_source = RoleLimitCountSource::CustomerSupplied;
-    model.roles[0].actions[0].limit = Some(invalid);
+fn given_role_action_with_a_limit_when_it_is_read_then_it_is_refused() {
+    let error = serde_json::from_value::<RoleActionRef>(serde_json::json!({
+        "resource_type": "repo",
+        "action_name": "read",
+        "scopes": ["tenant"],
+        "limit": {"key": "repos", "amount": 5},
+    }))
+    .expect_err("a role action has no limit");
 
-    let errors = model
-        .validate()
-        .expect_err("invalid customer-supplied hard policy must be rejected");
-    assert!(errors.iter().any(|error| {
-        matches!(
-            error,
-            ValidationError::InvalidFormat { field, .. }
-                if *field == "limit.enforcement_mode"
-        )
-    }));
-}
-
-#[test]
-fn given_limit_on_not_action_when_validating_configuration_then_configuration_is_rejected() {
-    let mut model = base_model();
-    let valid = RoleActionLimit::try_new(
-        "projects",
-        5,
-        "projects",
-        RoleLimitCountScope::Tenant,
-        RoleLimitCountSource::Capacity,
-        RoleLimitEnforcementMode::Hard,
-        120,
-        RoleLimitThresholds::default(),
-    )
-    .expect("valid limit");
-    model.roles[0].not_actions = vec![RoleActionRef {
-        resource_type: "repo".into(),
-        action_name: "read".into(),
-        scopes: vec![Scope::Tenant],
-        limit: Some(valid),
-    }];
-
-    let errors = model
-        .validate()
-        .expect_err("deny entries cannot carry granting limits");
-    assert!(errors.iter().any(|error| {
-        matches!(
-            error,
-            ValidationError::InvalidFormat { field, .. }
-                if *field == "roles[].not_actions[].limit"
-        )
-    }));
+    assert!(
+        error.to_string().contains("unknown field `limit`"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1228,7 +1278,6 @@ fn into_validated_expands_wildcard_action_references() {
         resource_type: "repo".into(),
         action_name: "*".into(),
         scopes: vec![Scope::Tenant],
-        limit: None,
     }];
 
     let validated = model.into_validated().expect("config should validate");
@@ -1267,6 +1316,28 @@ fn scope_mapping_requires_permissions_or_child_scopes() {
                     && message.contains("must include permissions or child scopes")
         )
     }));
+}
+
+#[test]
+fn scope_mapping_accepts_independent_scope_tokens_and_rejects_invalid_text() {
+    let mut model = base_model();
+    model.scope_mappings.push(ScopeMappingEntry {
+        scope: "documents:read".into(),
+        permissions: vec!["repo:read".into()],
+        includes: Vec::new(),
+    });
+    model.validate().expect("scope need not be a permission ID");
+    for invalid in ["contains space", "quote\"", "back\\slash", "café"] {
+        model.scope_mappings[0].scope = invalid.into();
+        assert!(
+            model
+                .validate()
+                .unwrap_err()
+                .iter()
+                .any(|error| matches!(error,
+            ValidationError::InvalidFormat { field, .. } if *field == "scope_mappings[].scope"))
+        );
+    }
 }
 
 #[test]
@@ -1520,7 +1591,6 @@ fn step_up_action_rule_must_reference_resource_action() {
 
 fn base_model() -> ConfigurationModel {
     ConfigurationModel {
-        version: 1,
         resource_types: vec![ResourceType {
             id: "repo".into(),
             name: "repo".into(),
@@ -1553,7 +1623,6 @@ fn base_model() -> ConfigurationModel {
                 resource_type: "repo".into(),
                 action_name: "read".into(),
                 scopes: vec![Scope::Tenant],
-                limit: None,
             }],
             not_actions: vec![],
             assignment_policy: permanent_policy_spec(),
@@ -1726,7 +1795,7 @@ fn given_wildcard_role_actions_with_distinct_scopes_when_validated_then_rejects_
     let scope_lists = [
         vec![Scope::Tenant],
         vec![Scope::Org],
-        vec![Scope::Own],
+        vec![Scope::Public],
         vec![Scope::Tenant, Scope::Org],
     ];
     model.roles = (0..20)
@@ -1741,7 +1810,6 @@ fn given_wildcard_role_actions_with_distinct_scopes_when_validated_then_rejects_
                     resource_type: "*".into(),
                     action_name: "*".into(),
                     scopes: scopes.clone(),
-                    limit: None,
                 })
                 .collect(),
             not_actions: Vec::new(),
@@ -1799,7 +1867,7 @@ fn given_entries_within_caps_but_too_many_policy_links_when_validated_then_rejec
         }],
         not_actions: Vec::new(),
     }];
-    let scopes = [Scope::Tenant, Scope::Org, Scope::Own, Scope::Shared]
+    let scopes = [Scope::Tenant, Scope::Org, Scope::Public]
         .into_iter()
         .cycle()
         .take(MAX_ROLE_ENTRY_SCOPES)

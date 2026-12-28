@@ -151,6 +151,38 @@ impl ValidatedEnqueue<'_> {
     }
 }
 
+impl ValidatedEnqueue<'_> {
+    /// Only a configured controller starts again by itself. Work that a caller
+    /// enqueued stays dead until somebody redrives it.
+    async fn restart_if_dead<S: JobStore>(
+        &self,
+        system: &JobSystem<S>,
+        encoded: &[u8],
+        existing: EnqueueResult,
+    ) -> JobResult<EnqueueResult, S::Error> {
+        let is_configured = matches!(
+            self.existing_match,
+            authority::ExistingJobMatch::ConfiguredSeed
+        );
+        let is_dead = is_configured
+            && crate::codec::decode_job_record(encoded)?.state
+                == crate::model::JobState::DeadLettered;
+        if !is_dead {
+            return Ok(existing);
+        }
+        let Some(scheduled_at) =
+            crate::admin::restart_dead_controller(system, existing.job_id, self.now).await?
+        else {
+            return Ok(existing);
+        };
+        Ok(EnqueueResult {
+            disposition: EnqueueDisposition::Enqueued,
+            wake: crate::time::WakeHint::At(scheduled_at),
+            ..existing
+        })
+    }
+}
+
 impl<S: JobStore> JobSystem<S> {
     fn validate_enqueue_job(
         &self,
@@ -194,10 +226,13 @@ async fn enqueue_validated<S: JobStore>(
             )?;
             if let Some(catalog) = &request.catalog {
                 catalog
-                    .confirm_existing(system, crate::store::Check::Value(job_key, encoded))
+                    .confirm_existing(
+                        system,
+                        crate::store::Check::Value(job_key, encoded.clone()),
+                    )
                     .await?;
             }
-            Ok(result)
+            request.restart_if_dead(system, &encoded, result).await
         }
         authority::EnqueueAuthority::Deduplicated { job_id } => Ok(EnqueueResult {
             job_id,

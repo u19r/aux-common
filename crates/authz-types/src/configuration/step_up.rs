@@ -4,7 +4,6 @@
 //! configure standards-aligned step-up behaviors without bespoke headers.
 
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 /// Authentication Context Class Reference values.
 ///
@@ -12,10 +11,11 @@ use utoipa::ToSchema;
 /// HardwareToken`. `RecentAuth` is not part of that ladder: it records that a
 /// fresh re-authentication happened and carries no assurance strength on its
 /// own, so it satisfies only itself (and the empty `None` requirement).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
-#[schema(example = "multi_factor")]
+#[cfg_attr(feature = "openapi", schema(example = "multi_factor"))]
 pub enum AcrLevel {
     /// No authentication (anonymous access).
     #[default]
@@ -92,55 +92,71 @@ fn default_true() -> bool {
 }
 
 /// A step-up rule describing additional authentication requirements.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[schema(example = json!({
-    "rule_id": "rule_mfa_sensitive",
-    "name": "MFA for sensitive actions",
-    "description": "Requires MFA for delete operations",
-    "required_acr": "multi_factor",
-    "max_auth_age_seconds": 3600,
-    "max_mfa_age_seconds": 600,
-    "required_amr": ["otp", "webauthn"],
-    "applies_to_api_keys": false
-}))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(example = json!({
+        "rule_id": "rule_mfa_sensitive",
+        "name": "MFA for sensitive actions",
+        "description": "Requires MFA for delete operations",
+        "required_acr": "multi_factor",
+        "max_auth_age_seconds": 3600,
+        "max_mfa_age_seconds": 600,
+        "required_amr": ["otp", "webauthn"],
+        "applies_to_api_keys": false
+    })))]
 pub struct StepUpRule {
     /// Unique identifier for the rule.
-    #[schema(min_length = 1, max_length = 58, example = "rule_mfa_sensitive")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(min_length = 1, max_length = 58, example = "rule_mfa_sensitive")
+    )]
     pub rule_id: String,
     /// Human-friendly name.
-    #[schema(
-        min_length = 1,
-        max_length = 128,
-        example = "MFA for sensitive actions"
+    #[cfg_attr(
+        feature = "openapi",
+        schema(
+            min_length = 1,
+            max_length = 128,
+            example = "MFA for sensitive actions"
+        )
     )]
     pub name: String,
     /// Optional description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(
-        nullable = true,
-        min_length = 1,
-        max_length = 250,
-        example = "Requires MFA for delete operations"
+    #[cfg_attr(
+        feature = "openapi",
+        schema(
+            nullable = true,
+            min_length = 1,
+            max_length = 250,
+            example = "Requires MFA for delete operations"
+        )
     )]
     pub description: Option<String>,
     /// Minimum required ACR level.
-    #[schema(value_type = String, example = "multi_factor")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, example = "multi_factor"))]
     pub required_acr: AcrLevel,
     /// Maximum seconds since last authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = true, minimum = 1, example = 3600)]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(nullable = true, minimum = 1, example = 3600)
+    )]
     pub max_auth_age_seconds: Option<u64>,
     /// Maximum seconds since last MFA completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = true, minimum = 1, example = 600)]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(nullable = true, minimum = 1, example = 600)
+    )]
     pub max_mfa_age_seconds: Option<u64>,
     /// Required AMR methods; at least one must be present to satisfy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schema(max_items = 10, example = json!(["otp", "webauthn"]))]
+    #[cfg_attr(feature = "openapi", schema(max_items = 10, example = json!(["otp", "webauthn"])))]
     pub required_amr: Vec<String>,
     /// Whether API keys must satisfy this rule.
     #[serde(default = "default_true")]
-    #[schema(default = true, example = true)]
+    #[cfg_attr(feature = "openapi", schema(default = true, example = true))]
     pub applies_to_api_keys: bool,
 }
 
@@ -191,26 +207,30 @@ impl StepUpRule {
 }
 
 /// Step-up configuration at the resource/action level.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
-#[schema(example = json!({
-    "default_rule": "rule_mfa_sensitive",
-    "action_rules": { "delete": "rule_mfa_delete" }
-}))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(example = json!({
+        "default_rule": "rule_mfa_sensitive",
+        "action_rules": { "delete": "rule_mfa_delete" }
+    })))]
 pub struct StepUpConfig {
     /// Default rule for the resource type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(
-        nullable = true,
-        min_length = 1,
-        max_length = 58,
-        example = "rule_mfa_sensitive"
+    #[cfg_attr(
+        feature = "openapi",
+        schema(
+            nullable = true,
+            min_length = 1,
+            max_length = 58,
+            example = "rule_mfa_sensitive"
+        )
     )]
     pub default_rule: Option<String>,
     /// Action-specific overrides.
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
-    #[schema(
-        value_type = std::collections::HashMap<String, String>,
-        example = json!({ "delete": "rule_mfa_delete" })
-    )]
+    #[cfg_attr(feature = "openapi", schema(
+            value_type = std::collections::HashMap<String, String>,
+            example = json!({ "delete": "rule_mfa_delete" })
+        ))]
     pub action_rules: std::collections::HashMap<String, String>,
 }

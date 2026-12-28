@@ -124,7 +124,6 @@ fn poll_in_flight<'a, S: JobStore>(
             return Some((
                 CompletedCandidate {
                     order: candidate.order,
-                    payload_bytes: candidate.payload_bytes,
                     result,
                 },
                 candidate.permit,

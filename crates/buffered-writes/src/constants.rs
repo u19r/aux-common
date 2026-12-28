@@ -46,10 +46,10 @@ pub(crate) const MAX_COMPLETED_OPERATION_RECEIPTS: usize = 4_096;
 #[cfg(feature = "disk")]
 pub(crate) const DISK_JOURNAL_MAGIC: &[u8; 8] = b"AUXBWJ01";
 #[cfg(feature = "disk")]
-pub(crate) const DISK_JOURNAL_VERSION: u16 = 8;
+pub(crate) const DISK_JOURNAL_VERSION: u16 = 1;
 
 #[cfg(feature = "valkey")]
-pub(crate) const VALKEY_STATE_VERSION: u16 = 6;
+pub(crate) const VALKEY_STATE_VERSION: u16 = 1;
 #[cfg(feature = "disk")]
 pub(crate) const DISK_JOURNAL_FILE_NAME: &str = "journal.bin";
 #[cfg(feature = "disk")]
@@ -90,7 +90,7 @@ pub(crate) const LAMBDA_IPC_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 #[cfg(feature = "tokio")]
 pub(crate) const DEFAULT_SPOT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-pub(crate) const BATCH_DIGEST_DOMAIN: &[u8] = b"aux-buffered-writes/batch/v2";
+pub(crate) const BATCH_DIGEST_DOMAIN: &[u8] = b"aux-buffered-writes/batch/v1";
 pub(crate) const BATCH_ENVELOPE_MAC_DOMAIN: &[u8] = b"aux-buffered-writes/queue-envelope/v1";
 pub(crate) const MIN_ENVELOPE_KEY_BYTES: usize = 32;
 pub(crate) const ADMISSION_DIGEST_DOMAIN: &[u8] = b"aux-buffered-writes/admission/v1";
@@ -134,7 +134,7 @@ redis.call('MSET', KEYS[1], ARGV[8], KEYS[2], ARGV[9])
 return 1
 "#;
 
-pub(crate) const REPLAY_QUARANTINE_VERSION: u16 = 2;
+pub(crate) const REPLAY_QUARANTINE_VERSION: u16 = 1;
 
 #[cfg(feature = "sqs")]
 pub(crate) const SQS_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
@@ -183,7 +183,7 @@ pub(crate) const LAMBDA_IPC_REQUEST_READ_TIMEOUT: Duration = Duration::from_mill
 #[cfg(feature = "lambda")]
 pub(crate) const LAMBDA_MAX_INVOCATION_ID_BYTES: usize = 128;
 #[cfg(feature = "lambda")]
-pub(crate) const LAMBDA_IPC_VERSION: u16 = 2;
+pub(crate) const LAMBDA_IPC_VERSION: u16 = 1;
 
 #[cfg(feature = "lambda")]
 pub(crate) const LAMBDA_API_INIT_TIMEOUT: Duration = Duration::from_secs(5);

@@ -123,3 +123,11 @@ async fn given_empty_capture_when_scoped_within_another_request_then_existing_co
     .await;
     assert_eq!(snapshot.db_calls, 1);
 }
+
+#[test]
+fn given_large_provider_work_when_scoped_then_the_future_holds_one_copy() {
+    let work = std::future::ready([0_u8; 4096]);
+    let size = std::mem::size_of_val(&work);
+    let scoped = RequestCostContext::capture().scope(work);
+    assert!(std::mem::size_of_val(&scoped) < 2 * size);
+}

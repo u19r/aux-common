@@ -152,3 +152,30 @@ fn render_claims_adds_permissions_and_rejects_protocol_collisions() {
     };
     assert!(saml.render_claims(PermissionSetProtocol::Saml).is_err());
 }
+
+#[test]
+fn given_reserved_permissions_claim_with_empty_permissions_when_validated_or_rendered_then_it_is_rejected()
+ {
+    let set = PermissionSet {
+        permissions: Vec::new(),
+        claims: BTreeMap::from([(
+            "permissions".to_string(),
+            serde_json::json!(["billing.admin"]),
+        )]),
+        ..service_set(1)
+    };
+
+    let reserved = |result: Result<(), ValidationError>| {
+        matches!(
+            result,
+            Err(ValidationError::InvalidFormat {
+                field: "permissions",
+                ..
+            })
+        )
+    };
+    assert!(reserved(set.validate()));
+    assert!(reserved(
+        set.render_claims(PermissionSetProtocol::OAuth).map(|_| ())
+    ));
+}

@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use authz_cedar::{
-    CedarUidRegistry, CompiledBundle, ParsedPolicySets, PreparedCedarAction, parse_policy_sets,
-    validate_bundle_for_config,
+    CedarUidRegistry, CompiledBundle, ParsedPolicySets, PreparedCedarAction, compile_policy_sets,
+    parse_policy_sets_for_config, parse_policy_sets_from_issuer,
 };
 use authz_types::{
     MAX_PERMISSIONS, MAX_ROLES, TokenContext, TokenScopeConfig, TokenScopeType,
@@ -10,8 +10,10 @@ use authz_types::{
 };
 use jiff::Timestamp;
 
-use super::constants::{PERMISSION_BITS_WORDS, ROLE_BITS_WORDS};
-use crate::{AuthzRuntimeError, AuthzRuntimeResult};
+use crate::{
+    AuthzRuntimeError, AuthzRuntimeResult,
+    constants::{PERMISSION_BITS_WORDS, ROLE_BITS_WORDS},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PermissionBits {
@@ -107,6 +109,15 @@ impl RoleBits {
         }
     }
 
+    pub fn contains(&self, index: usize) -> bool {
+        if index >= MAX_ROLES {
+            return false;
+        }
+        self.words
+            .get(index / 64)
+            .is_some_and(|slot| (*slot & (1_u64 << (index % 64))) != 0)
+    }
+
     pub fn any_intersection(&self, other: &Self) -> bool {
         self.words
             .iter()
@@ -131,8 +142,13 @@ impl RoleBits {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ActionMasks {
     pub(crate) permission_allow: PermissionBits,
+    /// Permissions with a `not_actions` entry.
     pub(crate) permission_deny: PermissionBits,
     pub(crate) role_allow: RoleBits,
+    /// Roles that refuse the action somewhere, by their own `not_actions` or
+    /// through a permission they hold. The scope of the entry decides where. A
+    /// key narrows permissions, so a deny kept only in permission bits would
+    /// disappear under a key that does not name it.
     pub(crate) role_deny: RoleBits,
 }
 
@@ -159,6 +175,8 @@ pub(crate) struct CompiledActionDescriptor {
 #[derive(Debug, Clone)]
 pub struct EvaluationRuntime {
     pub(crate) config: ValidatedConfigurationModel,
+    /// Published version of the model this runtime was built from.
+    policy_version: u64,
     pub(crate) policy_sets: ParsedPolicySets,
     cedar_uids: CedarUidRegistry,
     roles: Vec<RoleRuntime>,
@@ -195,27 +213,47 @@ impl ResolvedPermissionBits {
 }
 
 impl EvaluationRuntime {
+    /// Builds the runtime of one policy version from its model, with one Cedar
+    /// compile. Use this wherever the model is the source of the policy.
+    pub fn compile(
+        config: ValidatedConfigurationModel,
+        policy_version: u64,
+    ) -> AuthzRuntimeResult<Self> {
+        let policy_sets = compile_policy_sets(&config).map_err(AuthzRuntimeError::build)?;
+        Self::assemble(config, policy_version, policy_sets)
+    }
+
+    /// Builds the runtime of a bundle that another process compiled, such as
+    /// the policy snapshot a sidecar receives. It compiles the model once and
+    /// refuses a bundle with other contents, so a process whose generator
+    /// differs from the server's never decides by its own rules.
     pub fn build(
         config: ValidatedConfigurationModel,
         bundle: &CompiledBundle,
     ) -> AuthzRuntimeResult<Self> {
-        if config.permissions.len() > MAX_PERMISSIONS {
-            return Err(AuthzRuntimeError::build(format!(
-                "permissions exceed bitset capacity: {} > {}",
-                config.permissions.len(),
-                MAX_PERMISSIONS
-            )));
-        }
-        if config.roles.len() > MAX_ROLES {
-            return Err(AuthzRuntimeError::build(format!(
-                "roles exceed bitset capacity: {} > {}",
-                config.roles.len(),
-                MAX_ROLES
-            )));
-        }
+        let policy_sets =
+            parse_policy_sets_for_config(&config, bundle).map_err(AuthzRuntimeError::build)?;
+        Self::assemble(config, bundle.version, policy_sets)
+    }
 
-        validate_bundle_for_config(&config, bundle).map_err(AuthzRuntimeError::build)?;
-        let policy_sets = parse_policy_sets(bundle).map_err(AuthzRuntimeError::build)?;
+    /// Builds the runtime of a bundle that one trusted issuer supplied with its
+    /// model. It decides by the issuer's compiled policies and never by its
+    /// own generator. The issuer could change both, so recompiling would prove
+    /// nothing, and a caller that only uses this does not link the compiler.
+    pub fn build_from_issuer(
+        config: ValidatedConfigurationModel,
+        bundle: &CompiledBundle,
+    ) -> AuthzRuntimeResult<Self> {
+        let policy_sets =
+            parse_policy_sets_from_issuer(&config, bundle).map_err(AuthzRuntimeError::build)?;
+        Self::assemble(config, bundle.version, policy_sets)
+    }
+
+    fn assemble(
+        config: ValidatedConfigurationModel,
+        policy_version: u64,
+        policy_sets: ParsedPolicySets,
+    ) -> AuthzRuntimeResult<Self> {
         let cedar_uids = CedarUidRegistry::new(&config).map_err(AuthzRuntimeError::build)?;
         let mut permission_index = HashMap::with_capacity(config.permissions.len());
         let mut permissions = Vec::with_capacity(config.permissions.len());
@@ -296,6 +334,17 @@ impl EvaluationRuntime {
             }
         }
 
+        for masks in action_masks.values_mut().flat_map(HashMap::values_mut) {
+            for (role_idx, role) in roles.iter().enumerate() {
+                if role
+                    .permission_bits
+                    .any_intersection(&masks.permission_deny)
+                {
+                    masks.role_deny.set(role_idx);
+                }
+            }
+        }
+
         for resource in &config.resource_types {
             for action in &resource.actions {
                 action_masks_for_mut(&mut action_masks, &resource.id, &action.name);
@@ -336,6 +385,7 @@ impl EvaluationRuntime {
 
         Ok(Self {
             config,
+            policy_version,
             policy_sets,
             cedar_uids,
             roles,
@@ -349,6 +399,12 @@ impl EvaluationRuntime {
 
     pub fn config(&self) -> &ValidatedConfigurationModel {
         &self.config
+    }
+
+    /// The published policy version every decision from this runtime reports.
+    #[must_use]
+    pub fn policy_version(&self) -> u64 {
+        self.policy_version
     }
 
     /// Return whether the compiled runtime contains the configured resource
@@ -389,11 +445,8 @@ impl EvaluationRuntime {
         &self.cedar_uids
     }
 
-    pub(crate) fn actions_for_resource(
-        &self,
-        resource_type: &str,
-    ) -> Option<&HashMap<String, CompiledActionDescriptor>> {
-        self.action_descriptors.get(resource_type)
+    pub(crate) fn role_id(&self, role_idx: usize) -> Option<&str> {
+        self.roles.get(role_idx).map(|role| role.id.as_str())
     }
 
     pub fn role_ids_sorted(&self, bits: &RoleBits) -> Vec<String> {
@@ -407,17 +460,14 @@ impl EvaluationRuntime {
         out
     }
 
+    pub(crate) fn permission_idx(&self, permission_id: &str) -> Option<usize> {
+        self.permission_index.get(permission_id).copied()
+    }
+
     pub(crate) fn permission_id(&self, index: usize) -> Option<&str> {
         self.permissions
             .get(index)
             .map(|permission| permission.id.as_str())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn permission_action_score(&self, index: usize) -> Option<usize> {
-        self.permissions
-            .get(index)
-            .map(|permission| permission.action_score)
     }
 
     pub fn resolve_token_permissions(
@@ -435,6 +485,22 @@ impl EvaluationRuntime {
         now: Timestamp,
     ) -> ResolvedPermissionBits {
         self.resolve_token_permissions_for_resource_at(user_permissions, token_ctx, None, now)
+    }
+
+    /// The permissions a token's own scopes allow at a verified target
+    /// organization, whatever the subject holds. Used where access does not
+    /// come from the subject's roles, such as the public-read exemption.
+    pub(crate) fn token_permission_ceiling_at(
+        &self,
+        token_ctx: &TokenContext,
+        target_org_id: Option<&str>,
+        now: Timestamp,
+    ) -> ResolvedPermissionBits {
+        let mut configured = PermissionBits::default();
+        for permission_idx in 0..self.permissions.len() {
+            configured.set(permission_idx);
+        }
+        self.resolve_token_permissions_for_resource_at(&configured, token_ctx, target_org_id, now)
     }
 
     /// Intersect permissions with a token ceiling for a verified target
@@ -533,7 +599,7 @@ impl EvaluationRuntime {
 #[derive(Debug, Clone, Copy)]
 pub struct ScopedPermissionBits {
     pub permissions: PermissionBits,
-    pub checked_roles: RoleBits,
+    pub candidate_roles: RoleBits,
 }
 
 fn build_scope_permission_masks(
@@ -603,8 +669,13 @@ fn permission_allowed_for_resource(allowed_permissions: &[String], permission_id
         .any(|allowed| allowed == "*" || allowed == permission_id)
 }
 
-fn token_is_expired_at(token_ctx: &TokenContext, now: Timestamp) -> bool {
+pub(crate) fn token_is_expired_at(token_ctx: &TokenContext, now: Timestamp) -> bool {
     token_ctx
         .expires_at
-        .is_some_and(|expires_at| super::epoch_seconds(now) >= expires_at)
+        .is_some_and(|expires_at| epoch_seconds(now) >= expires_at)
+}
+
+/// Whole Unix seconds, rounded down for instants before the epoch.
+pub(crate) fn epoch_seconds(timestamp: Timestamp) -> i64 {
+    timestamp.as_second() - i64::from(timestamp.subsec_nanosecond() < 0)
 }

@@ -50,7 +50,8 @@ pub(crate) const SSRF_BLOCKED_FRAGMENT: &str = "fragment_not_allowed";
 pub(crate) const SSRF_BLOCKED_PORT: &str = "disallowed_port";
 pub(crate) const SSRF_BLOCKED_HOST_HEADER: &str = "host_header_override";
 
-pub(crate) const RESERVED_IP_RANGES: &[&str] = &[
+/// Networks always excluded by the tenant transport before embedded IPv4 checks.
+pub const RESERVED_IP_RANGES: &[&str] = &[
     "0.0.0.0/8",
     "10.0.0.0/8",
     "100.64.0.0/10",
@@ -59,6 +60,8 @@ pub(crate) const RESERVED_IP_RANGES: &[&str] = &[
     "172.16.0.0/12",
     "192.0.0.0/24",
     "192.0.2.0/24",
+    // Deprecated 6to4 relay anycast (RFC 7526).
+    "192.88.99.0/24",
     "192.168.0.0/16",
     "198.18.0.0/15",
     "198.51.100.0/24",

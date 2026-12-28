@@ -18,7 +18,7 @@ use crate::{
     test_helper::{FakeStore, block_on, system},
 };
 
-fn command(id: u128, key: &[u8], value: &'static [u8]) -> StoreTransaction {
+pub(super) fn command(id: u128, key: &[u8], value: &'static [u8]) -> StoreTransaction {
     StoreTransaction::try_from(StoreTransactionInput {
         operation_id: CommitOperationId::from(id.to_be_bytes()),
         checks: Vec::new(),
@@ -35,7 +35,7 @@ fn command(id: u128, key: &[u8], value: &'static [u8]) -> StoreTransaction {
     .unwrap()
 }
 
-fn reserve(engine: &crate::JobSystem<FakeStore>, index: u8, input: &StoreTransaction) -> Slot {
+pub(super) fn reserve(engine: &crate::JobSystem<FakeStore>, index: u8, input: &StoreTransaction) -> Slot {
     let vacant = block_on(engine.load_commit_slot(index)).unwrap();
     block_on(engine.reserve_commit_input(
         &vacant,
@@ -61,7 +61,12 @@ fn given_completed_witness_when_only_scan_budget_remains_then_recovery_acknowled
     let replacement = system(store.clone(), FairnessPolicy::low_volume(), 2);
     let mut budget = crate::budget::OperationBudget::new(1, replacement.clone_observer());
 
-    let progress = block_on(replacement.recover_pending_commits(&mut budget, || false)).unwrap();
+    let progress = block_on(replacement.recover_pending_commits(
+        &mut budget,
+        crate::time::MonotonicDeadline::ZERO,
+        || false,
+    ))
+    .unwrap();
 
     assert_eq!(progress.recovered, 1);
     assert!(!progress.pending);
@@ -463,12 +468,23 @@ fn given_recovery_input_exceeds_handler_payload_budget_when_driving_then_it_reco
         max_payload_bytes_in_flight: NonZeroUsize::MIN,
         max_completion_details: 1,
         max_store_operations: NonZeroU32::new(512).unwrap(),
-        stop_claiming_at: crate::MonotonicDeadline::from_nanos(1),
+        stop_claiming_at: crate::MonotonicDeadline::from_nanos(u64::MAX),
         finish_by: crate::MonotonicDeadline::from_nanos(u64::MAX),
     })
     .unwrap();
-    let report = block_on(replacement.drive(request, crate::Timestamp::ZERO, || {
+    let grace = super::constants::TAKEOVER_GRACE;
+    let first = block_on(replacement.drive(request.clone(), crate::Timestamp::ZERO, || {
         crate::MonotonicDeadline::ZERO
+    }))
+    .unwrap();
+    let after_grace = crate::Timestamp::ZERO.checked_add(grace).unwrap();
+    assert_eq!(
+        first.next_wake,
+        crate::WakeHint::At(after_grace),
+        "the producer may still be alive"
+    );
+    let report = block_on(replacement.drive(request, after_grace, || {
+        crate::MonotonicDeadline::from_duration(grace).unwrap()
     }))
     .unwrap();
     assert_eq!(report.stop_reason, crate::DriveStopReason::NoVisibleWork);

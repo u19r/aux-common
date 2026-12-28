@@ -9,6 +9,10 @@ mod discovery;
 mod fair_dispatch;
 #[cfg(test)]
 mod fair_dispatch_tests;
+mod healing;
+mod host;
+#[cfg(test)]
+mod isolation_tests;
 mod runner;
 mod scheduler;
 
@@ -19,6 +23,7 @@ pub(crate) use fair_dispatch::{
     fair_dispatch_configure, fair_dispatch_hol_escape, fair_dispatch_low_volume,
     fair_dispatch_release, fair_dispatch_scratch, fair_dispatch_select, fair_dispatch_service,
 };
+pub(crate) use host::HostDrives;
 pub(in crate::drive) use runner::claim_deadline_reached;
 pub(crate) use runner::drive;
 pub(crate) use scheduler::DriveClock;

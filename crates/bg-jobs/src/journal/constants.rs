@@ -1,5 +1,8 @@
 pub(super) const SLOT_COUNT: usize = 256;
 pub(super) const MAX_ADMISSION_ATTEMPTS: usize = 4;
+/// How long another worker's accepted command must stay unchanged before this
+/// worker finishes it. Its producer normally settles it within a few calls.
+pub(super) const TAKEOVER_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 pub(super) const HEAD_SCAN_BYTES: usize = 64 * 1024;
 pub(super) const HEAD_VERSION: u8 = 1;
 pub(super) const VACANT_HEAD_BYTES: usize = 10;

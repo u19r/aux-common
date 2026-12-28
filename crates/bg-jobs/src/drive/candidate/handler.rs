@@ -154,7 +154,11 @@ where
     fn poll_handler(&mut self, context: &mut Context<'_>) -> Poll<HandlerBoundaryResult> {
         loop {
             match Pin::new(&mut self.future).poll(context) {
-                Poll::Ready(result) => return self.finish_handler(result),
+                // A result that is there counts even when it comes late: the
+                // lease decides whether it can still be written.
+                Poll::Ready(result) => {
+                    return Poll::Ready(HandlerBoundaryResult::Finished(result));
+                }
                 Poll::Pending => {
                     if self.cancellation_ready(context) {
                         if self.deadline_reached() {
@@ -165,17 +169,6 @@ where
                     return self.poll_deadline(context);
                 }
             }
-        }
-    }
-
-    fn finish_handler(
-        &mut self,
-        result: Result<Result<JobOutcome, Box<dyn std::error::Error + Send + Sync>>, HandlerPanic>,
-    ) -> Poll<HandlerBoundaryResult> {
-        if self.deadline_reached() {
-            Poll::Ready(HandlerBoundaryResult::Deadline)
-        } else {
-            Poll::Ready(HandlerBoundaryResult::Finished(result))
         }
     }
 

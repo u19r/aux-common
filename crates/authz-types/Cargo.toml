@@ -9,6 +9,9 @@ publish = false
 [lib]
 doctest = false
 
+[features]
+openapi = ["dep:utoipa"]
+
 [dependencies]
 jiff = { workspace = true }
 oauth-dpop = { workspace = true }
@@ -19,7 +22,7 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror = { workspace = true }
 typed-builder = { workspace = true }
 url = { workspace = true }
-utoipa = { workspace = true }
+utoipa = { workspace = true, optional = true }
 
 [dev-dependencies]
 alloc-counter = { workspace = true }

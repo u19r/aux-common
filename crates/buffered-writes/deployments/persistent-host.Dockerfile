@@ -1,7 +1,9 @@
 # Versions: software-versions.json; details in software-version-consumers.md.
-ARG RUST_IMAGE=docker.io/library/rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+ARG RUST_IMAGE=docker.io/library/rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
 ARG RUNTIME_IMAGE=docker.io/library/debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
 FROM ${RUST_IMAGE} AS build
+ARG RUST_VERSION=1.101.0
+RUN rustup toolchain install "${RUST_VERSION}" --profile minimal && rustup default "${RUST_VERSION}"
 COPY --chmod=755 scripts/install-mold.sh /usr/local/bin/install-mold.sh
 RUN /usr/local/bin/install-mold.sh
 ENV RUSTFLAGS="-C link-arg=-B/opt/aux-mold-3.0.0/libexec/mold -C link-arg=-fuse-ld=bfd"

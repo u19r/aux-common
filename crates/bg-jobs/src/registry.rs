@@ -125,6 +125,15 @@ impl HandlerRegistry {
         })
     }
 
+    pub(crate) fn longest_timeout(&self) -> Duration {
+        self.registrations
+            .values()
+            .flat_map(HashMap::values)
+            .map(HandlerRegistration::default_timeout)
+            .max()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn get_ref(
         &self,
         kind: &JobKind,

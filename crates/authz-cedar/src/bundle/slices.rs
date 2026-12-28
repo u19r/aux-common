@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::constants::SLICE_SOFT_MAX_BYTES;
+use crate::{CedarError, SLICE_SOFT_MAX_BYTES};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SchemaSlice {
@@ -19,14 +19,11 @@ pub struct PolicySlice {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BundleManifest {
     pub version: u64,
-    /// Fingerprint of the validated authorization configuration used to
-    /// compile this bundle. `None` is retained only to decode legacy
-    /// persisted manifests; those manifests must be rebuilt before use.
-    #[serde(default)]
-    pub config_fingerprint: Option<String>,
+    /// Fingerprint of the generator version and the validated authorization
+    /// configuration that produced this bundle.
+    pub config_fingerprint: String,
     /// Digest of the base Cedar schema payload.
-    #[serde(default)]
-    pub base_schema_sha256: Option<String>,
+    pub base_schema_sha256: String,
     pub schema_slices: Vec<SliceMeta>,
     pub policy_slices: Vec<SliceMeta>,
     pub compiled_at_ms: Option<u128>,
@@ -36,10 +33,8 @@ pub struct BundleManifest {
 pub struct SliceMeta {
     pub key: String,
     pub size_bytes: usize,
-    /// Digest of the persisted slice payload. Optional only for decoding old
-    /// manifests; a bundle with missing integrity metadata is never accepted.
-    #[serde(default)]
-    pub sha256: Option<String>,
+    /// Digest of the persisted slice payload.
+    pub sha256: String,
 }
 
 pub(crate) fn sha256_hex(payload: impl AsRef<[u8]>) -> String {
@@ -49,12 +44,11 @@ pub(crate) fn sha256_hex(payload: impl AsRef<[u8]>) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-pub fn enforce_size(label: &str, bytes: usize) -> Result<(), String> {
+pub(crate) fn enforce_size(label: &str, bytes: usize) -> Result<(), CedarError> {
     if bytes > SLICE_SOFT_MAX_BYTES {
-        Err(format!(
+        return Err(CedarError::bundle_compilation(format!(
             "{label} exceeds soft limit {SLICE_SOFT_MAX_BYTES} bytes: {bytes}"
-        ))
-    } else {
-        Ok(())
+        )));
     }
+    Ok(())
 }

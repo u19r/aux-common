@@ -21,6 +21,29 @@ pub(in crate::drive) struct Discovery {
     pub(in crate::drive) future_wake: Option<Timestamp>,
     pub(in crate::drive) immediate_candidates: u32,
     pub(in crate::drive) stop_reason: Option<DriveStopReason>,
+    /// Jobs that this drive does not start. Their fair share is given back
+    /// unless another worker holds them.
+    pub(in crate::drive) left_alone: Vec<LeftAlone>,
+    unserved: crate::observer::UnservedJobs,
+}
+
+pub(in crate::drive) struct LeftAlone {
+    pub(in crate::drive) job_id: crate::ids::JobId,
+    pub(in crate::drive) when: Timestamp,
+    pub(in crate::drive) is_idle: bool,
+}
+
+impl LeftAlone {
+    fn from_candidate(candidate: &Candidate, now: Timestamp) -> Self {
+        Self {
+            job_id: candidate.record.job_id,
+            when: candidate.when,
+            is_idle: !matches!(
+                &candidate.record.state,
+                crate::model::JobState::Leased(lease) if lease.expires_at > now
+            ),
+        }
+    }
 }
 
 struct RouteEntries {
@@ -48,20 +71,66 @@ impl Discovery {
             future_wake: None,
             immediate_candidates: 0,
             stop_reason: None,
+            left_alone: Vec::new(),
+            unserved: crate::observer::UnservedJobs::default(),
         }
     }
 
-    pub(in crate::drive) fn record(&mut self, candidate: Candidate, now: Timestamp) {
+    /// Takes a job as a candidate only when this host can run it now. Any
+    /// other job costs the drive nothing more: no claim, no fair capacity, no
+    /// immediate wake, and no expiry by a host that does not own it.
+    pub(super) fn admit<S: JobStore>(
+        &mut self,
+        system: &JobSystem<S>,
+        request: &DriveRequest,
+        candidate: Candidate,
+        now: Timestamp,
+    ) {
+        if !can_run(system, request, &candidate.record) {
+            if candidate.when <= now {
+                let overdue = now.duration_since(candidate.when).unwrap_or_default();
+                self.unserved.jobs = self.unserved.jobs.saturating_add(1);
+                self.unserved.oldest = self.unserved.oldest.max(overdue);
+            }
+        } else if let Some(until) = system.host.deferred_until(candidate.record.job_id, now) {
+            self.wake_at(until);
+        } else {
+            self.record(candidate, now);
+            return;
+        }
+        self.left_alone
+            .push(LeftAlone::from_candidate(&candidate, now));
+    }
+
+    fn record(&mut self, candidate: Candidate, now: Timestamp) {
         if candidate.when <= now {
             self.immediate_candidates = self.immediate_candidates.saturating_add(1);
         } else {
-            self.future_wake = Some(
-                self.future_wake
-                    .map_or(candidate.when, |current| current.min(candidate.when)),
-            );
+            self.wake_at(candidate.when);
         }
         self.candidates.push(candidate);
     }
+
+    fn wake_at(&mut self, at: Timestamp) {
+        self.future_wake = Some(self.future_wake.map_or(at, |current| current.min(at)));
+    }
+}
+
+fn can_run<S: JobStore>(
+    system: &JobSystem<S>,
+    request: &DriveRequest,
+    record: &crate::model::JobRecordV1,
+) -> bool {
+    let fits =
+        record.payload.total_length as usize <= request.max_payload_bytes_in_flight().get();
+    if !fits {
+        system.observe(crate::observer::JobEvent::CapacityLimited {
+            resource: crate::observer::CapacityResource::PayloadBytes,
+        });
+    }
+    fits && system
+        .registry()
+        .contains(&record.kind, record.schema_version)
 }
 
 pub(in crate::drive) async fn discover<S: JobStore>(
@@ -104,6 +173,7 @@ pub(in crate::drive) async fn discover<S: JobStore>(
     }
     .load()
     .await?;
+    system.observe_unserved(discovery.unserved);
     Ok(discovery)
 }
 

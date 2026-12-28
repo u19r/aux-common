@@ -15,7 +15,7 @@ license.workspace = true
 [features]
 default = ["buffered-metering", "http-observer", "request-cost"]
 http-observer = ["dep:http-request"]
-request-cost = ["dep:tokio"]
+request-cost = ["dep:futures-util", "dep:tokio"]
 buffered-metering = ["request-cost", "dep:buffered-writes"]
 buffered-ec2 = ["buffered-metering", "buffered-writes/ec2"]
 buffered-disk = ["buffered-metering", "buffered-writes/disk"]
@@ -24,6 +24,8 @@ buffered-lambda = ["buffered-metering", "buffered-writes/lambda", "dep:thiserror
 buffered-sqs = ["buffered-metering", "buffered-writes/sqs"]
 
 [dependencies]
+compact_str = { workspace = true }
+futures-util = { workspace = true, optional = true }
 http = { workspace = true }
 metrics = { workspace = true }
 serde = { workspace = true }
@@ -36,6 +38,7 @@ buffered-writes = { workspace = true, optional = true }
 http-request = { workspace = true, optional = true }
 
 [dev-dependencies]
+alloc-counter = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

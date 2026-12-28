@@ -389,6 +389,13 @@ fn given_invalid_persisted_policy_when_deserialized_then_invariants_are_rejected
         "updated_at_ms": 10_000,
         "updated_by": "admin"
     });
+    let capped_permanent = json!({
+        "assignment_mode": "permanent_or_temporary",
+        "maximum_duration_seconds": 3_600,
+        "revision": 1,
+        "updated_at_ms": 10_000,
+        "updated_by": "admin"
+    });
 
     // When persisted JSON is decoded at the shared type boundary.
     let missing_error = serde_json::from_value::<AccessAssignmentPolicy>(missing_maximum)
@@ -397,6 +404,15 @@ fn given_invalid_persisted_policy_when_deserialized_then_invariants_are_rejected
         .expect_err("temporary persisted policy must reject a null maximum");
     let zero_error = serde_json::from_value::<AccessAssignmentPolicy>(zero_revision)
         .expect_err("persisted policy revision must be positive");
+    let capped_permanent_error = serde_json::from_value::<AccessAssignmentPolicy>(capped_permanent)
+        .expect_err("permanent persisted policy must reject a maximum");
+    let constructed = AccessAssignmentPolicy::try_new(
+        AccessAssignmentMode::PermanentOrTemporary,
+        Some(build_bounded_duration(3_600)),
+        1,
+        10_000,
+        None,
+    );
 
     // Then invalid policy state cannot be reconstructed from storage.
     assert!(
@@ -406,6 +422,18 @@ fn given_invalid_persisted_policy_when_deserialized_then_invariants_are_rejected
     );
     assert!(null_error.to_string().contains("maximum_duration_seconds"));
     assert!(zero_error.to_string().contains("revision"));
+    assert!(
+        capped_permanent_error
+            .to_string()
+            .contains("maximum_duration_seconds")
+    );
+    assert!(matches!(
+        constructed,
+        Err(ValidationError::InvalidFormat {
+            field: "maximum_duration_seconds",
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -531,5 +559,76 @@ fn given_assignment_enums_when_serialized_then_wire_names_are_snake_case() {
     }
     for (value, expected) in sources {
         assert_wire_name(value, expected);
+    }
+}
+
+#[test]
+fn given_renewal_ends_when_measured_from_now_then_only_bounded_future_ends_are_accepted() {
+    // (end offset from now in milliseconds, expected whole seconds)
+    let now = 1_700_000_000_000_i64;
+    let cases = [
+        (900_000, Some(MIN_ACCESS_ASSIGNMENT_DURATION_SECONDS)),
+        // A partial second rounds up, so an end just past the minimum stays
+        // valid.
+        (899_001, Some(MIN_ACCESS_ASSIGNMENT_DURATION_SECONDS)),
+        (
+            i64::from(MAX_ACCESS_ASSIGNMENT_DURATION_SECONDS) * 1_000,
+            Some(MAX_ACCESS_ASSIGNMENT_DURATION_SECONDS),
+        ),
+        (899_000, None),
+        (
+            i64::from(MAX_ACCESS_ASSIGNMENT_DURATION_SECONDS) * 1_000 + 1,
+            None,
+        ),
+        (0, None),
+        (-60_000, None),
+    ];
+    for (offset, expected) in cases {
+        let measured = AccessAssignmentDurationSeconds::until(now, now + offset);
+        match expected {
+            Some(seconds) => assert_eq!(measured.map(|value| value.get()), Ok(seconds), "{offset}"),
+            None => assert!(
+                matches!(
+                    measured,
+                    Err(ValidationError::OutOfRange {
+                        field: "expires_at",
+                        ..
+                    })
+                ),
+                "{offset}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn given_policies_when_validated_then_a_maximum_needs_temporary_required() {
+    let spec = |mode, maximum: Option<u32>| AccessAssignmentPolicySpec {
+        assignment_mode: mode,
+        maximum_duration_seconds: maximum.map(build_bounded_duration),
+    };
+    let cases = [
+        (
+            spec(AccessAssignmentMode::TemporaryRequired, Some(3_600)),
+            true,
+        ),
+        (spec(AccessAssignmentMode::PermanentOrTemporary, None), true),
+        (
+            spec(AccessAssignmentMode::PermanentOrTemporary, Some(3_600)),
+            false,
+        ),
+    ];
+    for (policy, accepted) in cases {
+        let result = policy.validate();
+        assert_eq!(result.is_ok(), accepted, "{policy:?}");
+        if let Err(error) = result {
+            assert!(matches!(
+                error,
+                ValidationError::InvalidFormat {
+                    field: "maximum_duration_seconds",
+                    ..
+                }
+            ));
+        }
     }
 }

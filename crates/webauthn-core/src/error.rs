@@ -18,7 +18,9 @@ pub enum WebAuthnError {
     UserPresenceMissing,
     #[error("user verification is required")]
     UserVerificationRequired,
-    #[error("unsupported WebAuthn extension data")]
+    /// The flagged extension data is absent, malformed or over the limits.
+    /// Well-formed outputs are ignored whether or not they are known.
+    #[error("WebAuthn extension data is malformed or too large")]
     UnsupportedExtensions,
     #[error("unsupported COSE key")]
     UnsupportedCoseKey,

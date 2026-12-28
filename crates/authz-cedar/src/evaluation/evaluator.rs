@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use authz_types::{
@@ -12,22 +12,20 @@ use cedar_policy::{
     AuthorizationError, Authorizer, Context, Decision, Entities, Entity, EntityId, EntityTypeName,
     EntityUid, EvaluationError, PolicySet, Request, RestrictedExpression,
 };
-
-use super::constants::{
-    MAX_CONTEXT_COLLECTION_ITEMS, MAX_CONTEXT_NESTING, MAX_CONTEXT_STRING_BYTES,
+use cedar_policy_core::ast::{
+    Context as CedarContext, EntityUID as CedarEntityUid, Value as CedarValue,
 };
+
 use crate::{
-    CedarError,
-    bundle::{
-        BUNDLE_MANIFEST_MAX_BYTES, BUNDLE_POLICY_MAX_BYTES, BUNDLE_SCHEMA_MAX_BYTES,
-        BundleManifest, CompiledBundle, MAX_POLICY_SLICES, MAX_SCHEMA_SLICES, SLICE_SOFT_MAX_BYTES,
-        SchemaSlice, SliceMeta, sha256_hex,
-    },
+    CedarError, CompiledBundle,
+    bundle::bundle_integrity_error,
+    constants::{MAX_CONTEXT_COLLECTION_ITEMS, MAX_CONTEXT_NESTING, MAX_CONTEXT_STRING_BYTES},
+    validate_bundle_integrity,
 };
 
 #[derive(Debug, Clone)]
 pub struct ParsedPolicySets {
-    by_resource_type: HashMap<String, Arc<PolicySet>>,
+    pub(crate) by_resource_type: HashMap<String, Arc<PolicySet>>,
 }
 
 impl ParsedPolicySets {
@@ -138,12 +136,12 @@ impl CedarUidRegistry {
             resource_type: request.resource.resource_type.clone(),
             principal: EntityUid::from_type_name_and_id(
                 subject_type.clone(),
-                EntityId::new(request.subject.id.clone()),
+                EntityId::new(&request.subject.id),
             ),
             action: action.clone(),
             resource: EntityUid::from_type_name_and_id(
                 resource.entity_type.clone(),
-                EntityId::new(request.resource.id.clone()),
+                EntityId::new(&request.resource.id),
             ),
         })
     }
@@ -220,7 +218,14 @@ pub struct CedarInternalContext {
     pub token_org_id_present: bool,
     pub token_org_id: String,
     pub token_owner_org_ids: Vec<String>,
-    pub allowed_actions: Vec<String>,
+    /// The key carries the subject's whole authority. Role-level actions have
+    /// no permission that a narrower key could name, so only such a key
+    /// reaches them.
+    pub token_is_full_access: bool,
+    /// Permissions of a narrower key that allow an evaluated action.
+    pub token_permission_ids: Vec<String>,
+    /// The key's own scopes cover the public-read exemption.
+    pub token_allows_public_read: bool,
     pub session_present: bool,
     pub session_acr: i64,
     pub session_amr: Vec<String>,
@@ -377,20 +382,6 @@ pub fn evaluate_batch_owned_with_policy_sets(
 }
 
 pub fn parse_policy_sets(bundle: &CompiledBundle) -> Result<ParsedPolicySets, CedarError> {
-    if bundle.policy_slices.len() > MAX_POLICY_SLICES {
-        return Err(CedarError::evaluation(format!(
-            "policy slice count exceeds maximum of {MAX_POLICY_SLICES}"
-        )));
-    }
-    // Check cheap resource limits before hashing any payload. This keeps the
-    // rejection deterministic for oversized attacker-controlled input.
-    for policy_slice in &bundle.policy_slices {
-        if policy_slice.policies_json.len() > SLICE_SOFT_MAX_BYTES {
-            return Err(CedarError::evaluation(format!(
-                "policy slice exceeds maximum of {SLICE_SOFT_MAX_BYTES} bytes"
-            )));
-        }
-    }
     validate_bundle_integrity(bundle)?;
     let mut policy_sets_by_resource: HashMap<&str, PolicySet> = HashMap::new();
     for policy_slice in &bundle.policy_slices {
@@ -421,157 +412,27 @@ fn validate_batch_length(request: &BatchEvaluationRequest) -> Result<(), CedarEr
     Ok(())
 }
 
-/// Validate the self-describing integrity metadata on an untrusted bundle.
-///
-/// This check is intentionally independent from configuration validation: it
-/// detects payload/manifest mismatches before Cedar parses attacker-controlled
-/// JSON, while [`validate_bundle_for_config`] binds the same bundle to the
-/// configuration that the runtime is about to use.
-pub fn validate_bundle_integrity(bundle: &CompiledBundle) -> Result<(), CedarError> {
-    let manifest = &bundle.manifest;
-    if bundle.schema_slices.len() > MAX_SCHEMA_SLICES {
-        return Err(bundle_integrity_error(format!(
-            "schema slice count exceeds maximum of {MAX_SCHEMA_SLICES}"
-        )));
-    }
-    if bundle.policy_slices.len() > MAX_POLICY_SLICES {
-        return Err(bundle_integrity_error(format!(
-            "policy slice count exceeds maximum of {MAX_POLICY_SLICES}"
-        )));
-    }
-    if manifest.schema_slices.len() > MAX_SCHEMA_SLICES {
-        return Err(bundle_integrity_error(format!(
-            "schema manifest count exceeds maximum of {MAX_SCHEMA_SLICES}"
-        )));
-    }
-    if manifest.policy_slices.len() > MAX_POLICY_SLICES {
-        return Err(bundle_integrity_error(format!(
-            "policy manifest count exceeds maximum of {MAX_POLICY_SLICES}"
-        )));
-    }
+/// Parse the policies of an intact bundle that declares `config` as its source.
+/// This does not prove that the policies came from `config`, so it suits only a
+/// bundle from the issuer that is also trusted to supply `config`.
+pub fn parse_policy_sets_from_issuer(
+    config: &ValidatedConfigurationModel,
+    bundle: &CompiledBundle,
+) -> Result<ParsedPolicySets, CedarError> {
+    require_matching_fingerprint(config, bundle)?;
+    parse_policy_sets(bundle)
+}
 
-    let schema_bytes = bundle
-        .schema_slices
-        .iter()
-        .try_fold(0usize, |total, slice| {
-            if slice.schema_json.len() > SLICE_SOFT_MAX_BYTES {
-                return Err(bundle_integrity_error("schema slice exceeds size limit"));
-            }
-            total
-                .checked_add(slice.schema_json.len())
-                .ok_or_else(|| bundle_integrity_error("schema bundle size overflow"))
-        })?;
-    if schema_bytes > BUNDLE_SCHEMA_MAX_BYTES {
-        return Err(bundle_integrity_error("schema bundle exceeds size limit"));
-    }
-
-    let manifest_bytes = manifest
-        .schema_slices
-        .iter()
-        .chain(manifest.policy_slices.iter())
-        .try_fold(0usize, |total, meta| {
-            let digest_bytes = meta.sha256.as_ref().map_or(0, String::len);
-            total
-                .checked_add(meta.key.len())
-                .and_then(|value| value.checked_add(digest_bytes))
-                .and_then(|value| value.checked_add(std::mem::size_of::<SliceMeta>()))
-                .ok_or_else(|| bundle_integrity_error("bundle manifest size overflow"))
-        })?;
-    if manifest_bytes > BUNDLE_MANIFEST_MAX_BYTES {
-        return Err(bundle_integrity_error("bundle manifest exceeds size limit"));
-    }
-
-    if manifest.version != bundle.version {
+fn require_matching_fingerprint(
+    config: &ValidatedConfigurationModel,
+    bundle: &CompiledBundle,
+) -> Result<(), CedarError> {
+    let expected_fingerprint = crate::configuration_fingerprint(config)?;
+    if bundle.manifest.config_fingerprint != expected_fingerprint {
         return Err(bundle_integrity_error(
-            "manifest version does not match bundle version",
+            "bundle configuration fingerprint does not match runtime configuration",
         ));
     }
-
-    let policy_bytes = bundle
-        .policy_slices
-        .iter()
-        .try_fold(0usize, |total, slice| {
-            if slice.policies_json.len() > SLICE_SOFT_MAX_BYTES {
-                return Err(bundle_integrity_error("policy slice exceeds size limit"));
-            }
-            total
-                .checked_add(slice.policies_json.len())
-                .ok_or_else(|| bundle_integrity_error("policy bundle size overflow"))
-        })?;
-    if policy_bytes > BUNDLE_POLICY_MAX_BYTES {
-        return Err(bundle_integrity_error(format!(
-            "policy bundle exceeds maximum of {BUNDLE_POLICY_MAX_BYTES} bytes"
-        )));
-    }
-
-    let config_fingerprint = required_digest(
-        manifest.config_fingerprint.as_ref(),
-        "configuration fingerprint",
-    )?;
-    if config_fingerprint.len() != 64 || !is_lower_hex(config_fingerprint) {
-        return Err(bundle_integrity_error(
-            "configuration fingerprint is not a SHA-256 hex digest",
-        ));
-    }
-
-    if bundle.base_schema_json.len() > SLICE_SOFT_MAX_BYTES {
-        return Err(bundle_integrity_error("base schema exceeds size limit"));
-    }
-    let base_schema_digest =
-        required_digest(manifest.base_schema_sha256.as_ref(), "base schema digest")?;
-    if base_schema_digest != sha256_hex(bundle.base_schema_json.as_bytes()) {
-        return Err(bundle_integrity_error("base schema digest mismatch"));
-    }
-
-    let schema_actual = bundle
-        .schema_slices
-        .iter()
-        .map(schema_integrity_record)
-        .collect::<Result<Vec<_>, _>>()?;
-    let schema_declared = manifest
-        .schema_slices
-        .iter()
-        .map(declared_integrity_record)
-        .collect::<Result<Vec<_>, _>>()?;
-    if sorted_records(schema_actual) != sorted_records(schema_declared) {
-        return Err(bundle_integrity_error("schema slice manifest mismatch"));
-    }
-
-    let policy_actual = bundle
-        .policy_slices
-        .iter()
-        .map(|slice| {
-            if slice.resource_type.trim().is_empty() {
-                return Err(bundle_integrity_error(
-                    "policy slice has empty resource type",
-                ));
-            }
-            if slice.size_bytes != slice.policies_json.len() {
-                return Err(bundle_integrity_error(
-                    "policy slice size metadata mismatch",
-                ));
-            }
-            Ok((
-                slice.resource_type.clone(),
-                slice.size_bytes,
-                sha256_hex(slice.policies_json.as_bytes()),
-            ))
-        })
-        .collect::<Result<Vec<_>, CedarError>>()?;
-    let policy_declared = manifest
-        .policy_slices
-        .iter()
-        .map(|meta| {
-            let resource_type = policy_manifest_resource_type(&meta.key)?;
-            let (_, size_bytes, digest) = declared_integrity_record(meta)?;
-            Ok((resource_type, size_bytes, digest))
-        })
-        .collect::<Result<Vec<_>, CedarError>>()?;
-    if sorted_records(policy_actual) != sorted_records(policy_declared) {
-        return Err(bundle_integrity_error("policy slice manifest mismatch"));
-    }
-
-    validate_policy_manifest_keys(manifest)?;
     Ok(())
 }
 
@@ -583,16 +444,21 @@ pub fn validate_bundle_for_config(
     config: &ValidatedConfigurationModel,
     bundle: &CompiledBundle,
 ) -> Result<(), CedarError> {
-    validate_bundle_integrity(bundle)?;
-    let expected_fingerprint = crate::configuration_fingerprint(config)?;
-    if bundle.manifest.config_fingerprint.as_deref() != Some(expected_fingerprint.as_str()) {
-        return Err(bundle_integrity_error(
-            "bundle configuration fingerprint does not match runtime configuration",
-        ));
-    }
+    parse_policy_sets_for_config(config, bundle).map(|_| ())
+}
 
-    let expected = crate::compile_policy_bundle(config, bundle.version)
-        .map_err(|_| bundle_integrity_error("cannot compile expected bundle"))?;
+/// Validate the exact generated bundle and return the policies already parsed
+/// and strictly checked while reconstructing its expected contents.
+pub fn parse_policy_sets_for_config(
+    config: &ValidatedConfigurationModel,
+    bundle: &CompiledBundle,
+) -> Result<ParsedPolicySets, CedarError> {
+    validate_bundle_integrity(bundle)?;
+    require_matching_fingerprint(config, bundle)?;
+
+    let (expected, policy_sets) =
+        crate::bundle::compile_policy_bundle_with_policy_sets(config, bundle.version)
+            .map_err(|_| bundle_integrity_error("cannot compile expected bundle"))?;
     let mut actual_manifest = bundle.manifest.clone();
     actual_manifest.compiled_at_ms = None;
     let mut expected_manifest = expected.manifest.clone();
@@ -606,121 +472,20 @@ pub fn validate_bundle_for_config(
             "bundle payload does not match runtime configuration",
         ));
     }
-    Ok(())
-}
-
-fn bundle_integrity_error(message: impl Into<String>) -> CedarError {
-    CedarError::evaluation(format!("bundle integrity check failed: {}", message.into()))
-}
-
-fn required_digest<'a>(digest: Option<&'a String>, label: &str) -> Result<&'a str, CedarError> {
-    let Some(digest) = digest else {
-        return Err(bundle_integrity_error(format!("{label} is missing")));
-    };
-    if digest.is_empty() {
-        return Err(bundle_integrity_error(format!("{label} is empty")));
-    }
-    Ok(digest)
-}
-
-fn is_lower_hex(value: &str) -> bool {
-    value
-        .as_bytes()
-        .iter()
-        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-}
-
-fn schema_integrity_record(slice: &SchemaSlice) -> Result<(String, usize, String), CedarError> {
-    if slice.resource_type.trim().is_empty() {
-        return Err(bundle_integrity_error(
-            "schema slice has empty resource type",
-        ));
-    }
-    if slice.schema_json.len() > SLICE_SOFT_MAX_BYTES || slice.size_bytes != slice.schema_json.len()
-    {
-        return Err(bundle_integrity_error(
-            "schema slice size metadata mismatch",
-        ));
-    }
-    Ok((
-        slice.resource_type.clone(),
-        slice.size_bytes,
-        sha256_hex(slice.schema_json.as_bytes()),
-    ))
-}
-
-fn declared_integrity_record(meta: &SliceMeta) -> Result<(String, usize, String), CedarError> {
-    if meta.key.trim().is_empty() {
-        return Err(bundle_integrity_error("slice manifest key is empty"));
-    }
-    let digest = required_digest(meta.sha256.as_ref(), "slice digest")?;
-    if digest.len() != 64 || !is_lower_hex(digest) {
-        return Err(bundle_integrity_error(
-            "slice digest is not a SHA-256 hex digest",
-        ));
-    }
-    Ok((meta.key.clone(), meta.size_bytes, digest.to_string()))
-}
-
-fn sorted_records(mut records: Vec<(String, usize, String)>) -> Vec<(String, usize, String)> {
-    records.sort();
-    records
-}
-
-fn policy_manifest_resource_type(key: &str) -> Result<String, CedarError> {
-    let Some((resource_type, suffix)) = key.split_once('#') else {
-        return Ok(key.to_string());
-    };
-    if resource_type.is_empty() || suffix.parse::<usize>().is_err() {
-        return Err(bundle_integrity_error("invalid policy slice manifest key"));
-    }
-    Ok(resource_type.to_string())
-}
-
-fn validate_policy_manifest_keys(manifest: &BundleManifest) -> Result<(), CedarError> {
-    let mut by_resource: HashMap<String, Vec<Option<usize>>> = HashMap::new();
-    for meta in &manifest.policy_slices {
-        let Some((resource_type, suffix)) = meta.key.split_once('#') else {
-            by_resource.entry(meta.key.clone()).or_default().push(None);
-            continue;
-        };
-        let index = suffix
-            .parse::<usize>()
-            .map(Some)
-            .map_err(|_| bundle_integrity_error("invalid policy slice manifest key"))?;
-        by_resource
-            .entry(resource_type.to_string())
-            .or_default()
-            .push(index);
-    }
-    for (resource_type, mut indexes) in by_resource {
-        indexes.sort();
-        let expected = (0..indexes.len())
-            .map(|index| if index == 0 { None } else { Some(index) })
-            .collect::<Vec<_>>();
-        if indexes != expected {
-            return Err(bundle_integrity_error(format!(
-                "policy slice manifest keys are not contiguous for {resource_type}"
-            )));
-        }
-    }
-    Ok(())
+    Ok(policy_sets)
 }
 
 pub fn prepare_request_uids(request: &EvaluationRequest) -> Result<CedarRequestUids, CedarError> {
     let resource_type = request.resource.resource_type.clone();
-    let subject_id = request.subject.id.clone();
-    let resource_id = request.resource.id.clone();
-
-    let action = entity_uid_owned(
+    let action = entity_uid(
         "Authz::Action",
-        format!("{}:{}", resource_type, request.action.name),
+        &format!("{}:{}", resource_type, request.action.name),
     )
     .map_err(CedarError::evaluation)?;
-    let principal = principal_uid_owned(request.subject.subject_type.as_str(), subject_id)
+    let principal = principal_uid(request.subject.subject_type.as_str(), &request.subject.id)
         .map_err(CedarError::evaluation)?;
     let resource =
-        resource_uid_owned(&resource_type, resource_id).map_err(CedarError::evaluation)?;
+        resource_uid(&resource_type, &request.resource.id).map_err(CedarError::evaluation)?;
 
     Ok(CedarRequestUids {
         resource_type,
@@ -1111,8 +876,14 @@ fn build_entities_and_context_owned_with_parents(
     internal_context: Option<CedarInternalContext>,
     request_uids: Option<&CedarRequestUids>,
 ) -> Result<(Entities, Context), String> {
-    let principal_type = subject_entity_type(request.subject.subject_type.as_str());
-    let resource_type = crate::schema::to_pascal_case(&request.resource.resource_type);
+    let principal_uid = match request_uids {
+        Some(uids) => uids.principal.clone(),
+        None => principal_uid(request.subject.subject_type.as_str(), &request.subject.id)?,
+    };
+    let resource_uid = match request_uids {
+        Some(uids) => uids.resource.clone(),
+        None => resource_uid(&request.resource.resource_type, &request.resource.id)?,
+    };
 
     let mut principal_props = match request.subject.properties {
         Some(serde_json::Value::Object(map)) => map,
@@ -1120,7 +891,7 @@ fn build_entities_and_context_owned_with_parents(
     };
     principal_props.insert(
         "id".to_string(),
-        serde_json::Value::String(request.subject.id.clone()),
+        serde_json::Value::String(request.subject.id),
     );
     let resource_props = match request.resource.properties {
         Some(serde_json::Value::Object(map)) => map,
@@ -1144,44 +915,35 @@ fn build_entities_and_context_owned_with_parents(
         // discarded. Non-object wire context is intentionally normalized by
         // `context_from_value` when typed internal context is present.
         if matches!(&context_attrs, serde_json::Value::Object(_)) {
-            let _ = context_from_value(context_attrs.clone(), None)?;
+            let _ = context_from_value(context_attrs, None)?;
         }
         context_attrs = serde_json::Value::Object(Default::default());
     }
     let context = context_from_value(context_attrs, internal_context)?;
-
-    let principal_uid = match request_uids {
-        Some(uids) => uids.principal.clone(),
-        None => principal_uid(&principal_type, &request.subject.id)?,
-    };
-    let resource_uid = match request_uids {
-        Some(uids) => uids.resource.clone(),
-        None => resource_uid(&resource_type, &request.resource.id)?,
-    };
 
     let entities = build_entities_from_converted_inputs(EntityConvertedBuildInputs {
         principal_uid,
         principal_attrs: restricted_attrs_from_map(principal_props)?,
         resource_uid,
         resource_attrs: restricted_attrs_from_map(resource_props)?,
-        subject_parents: subject_parents.to_vec(),
-        resource_parents: resource_parents.to_vec(),
+        subject_parents,
+        resource_parents,
     })?;
 
     Ok((entities, context))
 }
 
-struct EntityConvertedBuildInputs {
+struct EntityConvertedBuildInputs<'a> {
     principal_uid: EntityUid,
     principal_attrs: Vec<(String, RestrictedExpression)>,
     resource_uid: EntityUid,
     resource_attrs: Vec<(String, RestrictedExpression)>,
-    subject_parents: Vec<EntityParentRef>,
-    resource_parents: Vec<EntityParentRef>,
+    subject_parents: &'a [EntityParentRef],
+    resource_parents: &'a [EntityParentRef],
 }
 
 fn build_entities_from_converted_inputs(
-    inputs: EntityConvertedBuildInputs,
+    inputs: EntityConvertedBuildInputs<'_>,
 ) -> Result<Entities, String> {
     let EntityConvertedBuildInputs {
         principal_uid,
@@ -1192,23 +954,32 @@ fn build_entities_from_converted_inputs(
         resource_parents,
     } = inputs;
 
-    let principal_parent_uids = parent_uids(&subject_parents)?;
-    let resource_parent_uids = parent_uids(&resource_parents)?;
+    let mut principal_parent_uids = parent_uids(subject_parents)?;
+    let mut resource_parent_uids = parent_uids(resource_parents)?;
 
     let principal_entity = Entity::new_with_tags(
         principal_uid,
         principal_attrs,
-        principal_parent_uids.clone(),
+        principal_parent_uids.iter().cloned(),
         [],
     )
     .map_err(|_| "principal entity is invalid".to_owned())?;
     let resource_entity = Entity::new_with_tags(
         resource_uid,
         resource_attrs,
-        resource_parent_uids.clone(),
+        resource_parent_uids.iter().cloned(),
         [],
     )
     .map_err(|_| "resource entity is invalid".to_owned())?;
+
+    // Ownership can make the resource a parent of the principal. Keep the
+    // edge above, but never add an empty copy of either complete entity.
+    if !principal_parent_uids.is_empty() {
+        principal_parent_uids.remove(&resource_entity.uid());
+    }
+    if !resource_parent_uids.is_empty() {
+        resource_parent_uids.remove(&principal_entity.uid());
+    }
 
     let mut entities = Vec::with_capacity(2 + subject_parents.len() + resource_parents.len());
     entities.push(principal_entity);
@@ -1245,122 +1016,124 @@ fn context_from_value(
     if map.is_empty() && internal_context.is_none() {
         return Ok(Context::empty());
     }
-    let mut pairs = Vec::with_capacity(map.len() + usize::from(internal_context.is_some()));
+    if let Some(internal) = internal_context {
+        // These trusted fields are already typed Cedar values. Building an AST
+        // and interpreting it would allocate a second representation of them.
+        let attrs = [(
+            CONTEXT_INTERNAL_KEY.into(),
+            value_from_internal_context(internal),
+        )]
+        .into_iter()
+        .collect();
+        return Ok(CedarContext::Value(Arc::new(attrs)).into());
+    }
+    let mut pairs = Vec::with_capacity(map.len());
     for (key, value) in map {
         pairs.push((key, restricted_expr_from_value(value)?));
-    }
-    if let Some(internal_context) = internal_context {
-        pairs.push((
-            CONTEXT_INTERNAL_KEY.to_string(),
-            restricted_expr_from_internal_context(internal_context)?,
-        ));
     }
     Context::from_pairs(pairs).map_err(|_| "Cedar context is invalid".to_owned())
 }
 
-fn restricted_expr_from_internal_context(
-    context: CedarInternalContext,
-) -> Result<RestrictedExpression, String> {
+fn value_from_internal_context(context: CedarInternalContext) -> CedarValue {
     let entity_set = |entities: Vec<CedarEntityRef>| {
-        RestrictedExpression::new_set(
+        cedar_value_set(
             entities
                 .into_iter()
-                .map(|entity| RestrictedExpression::new_entity_uid(entity.uid)),
+                .map(|entity| CedarValue::from(CedarEntityUid::from(entity.uid))),
         )
     };
-    let string_set = |values: Vec<String>| {
-        RestrictedExpression::new_set(values.into_iter().map(RestrictedExpression::new_string))
-    };
-    let resource_scopes = context
-        .resource_scopes
-        .into_iter()
-        .map(|scope| {
-            RestrictedExpression::new_record([
+    let string_set =
+        |values: Vec<String>| cedar_value_set(values.into_iter().map(CedarValue::from));
+    let resource_scopes = context.resource_scopes.into_iter().map(|scope| {
+        CedarValue::record(
+            [
                 (
-                    "role".to_string(),
-                    RestrictedExpression::new_entity_uid(scope.role.uid),
+                    "role",
+                    CedarValue::from(CedarEntityUid::from(scope.role.uid)),
                 ),
                 (
-                    "resource".to_string(),
-                    RestrictedExpression::new_entity_uid(scope.resource.uid),
+                    "resource",
+                    CedarValue::from(CedarEntityUid::from(scope.resource.uid)),
                 ),
-            ])
-            .map_err(|_| "resource scope context is invalid".to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+            ],
+            None,
+        )
+    });
 
-    RestrictedExpression::new_record([
-        (
-            "capacity_accounting".to_string(),
-            RestrictedExpression::new_bool(context.capacity_accounting),
-        ),
-        (
-            "token_present".to_string(),
-            RestrictedExpression::new_bool(context.token_present),
-        ),
-        (
-            "token_is_subject_credential".to_string(),
-            RestrictedExpression::new_bool(context.token_is_subject_credential),
-        ),
-        (
-            "token_valid".to_string(),
-            RestrictedExpression::new_bool(context.token_valid),
-        ),
-        (
-            "token_resource_filter_enabled".to_string(),
-            RestrictedExpression::new_bool(context.token_resource_filter_enabled),
-        ),
-        (
-            "token_resource_filter".to_string(),
-            entity_set(context.token_resource_filter),
-        ),
-        (
-            "resource_scopes".to_string(),
-            RestrictedExpression::new_set(resource_scopes),
-        ),
-        (
-            "token_org_id_present".to_string(),
-            RestrictedExpression::new_bool(context.token_org_id_present),
-        ),
-        (
-            "token_org_id".to_string(),
-            RestrictedExpression::new_string(context.token_org_id),
-        ),
-        (
-            "token_owner_org_ids".to_string(),
-            string_set(context.token_owner_org_ids),
-        ),
-        (
-            "allowed_actions".to_string(),
-            string_set(context.allowed_actions),
-        ),
-        (
-            "session_present".to_string(),
-            RestrictedExpression::new_bool(context.session_present),
-        ),
-        (
-            "session_acr".to_string(),
-            RestrictedExpression::new_long(context.session_acr),
-        ),
-        ("session_amr".to_string(), string_set(context.session_amr)),
-        (
-            "session_auth_age_present".to_string(),
-            RestrictedExpression::new_bool(context.session_auth_age_present),
-        ),
-        (
-            "session_auth_age_seconds".to_string(),
-            RestrictedExpression::new_long(context.session_auth_age_seconds),
-        ),
-        (
-            "session_mfa_age_present".to_string(),
-            RestrictedExpression::new_bool(context.session_mfa_age_present),
-        ),
-        (
-            "session_mfa_age_seconds".to_string(),
-            RestrictedExpression::new_long(context.session_mfa_age_seconds),
-        ),
-    ])
-    .map_err(|_| "internal Cedar context is invalid".to_owned())
+    CedarValue::record(
+        [
+            (
+                "capacity_accounting",
+                CedarValue::from(context.capacity_accounting),
+            ),
+            ("token_present", CedarValue::from(context.token_present)),
+            (
+                "token_is_subject_credential",
+                CedarValue::from(context.token_is_subject_credential),
+            ),
+            ("token_valid", CedarValue::from(context.token_valid)),
+            (
+                "token_resource_filter_enabled",
+                CedarValue::from(context.token_resource_filter_enabled),
+            ),
+            (
+                "token_resource_filter",
+                entity_set(context.token_resource_filter),
+            ),
+            ("resource_scopes", cedar_value_set(resource_scopes)),
+            (
+                "token_org_id_present",
+                CedarValue::from(context.token_org_id_present),
+            ),
+            ("token_org_id", CedarValue::from(context.token_org_id)),
+            (
+                "token_owner_org_ids",
+                string_set(context.token_owner_org_ids),
+            ),
+            (
+                "token_is_full_access",
+                CedarValue::from(context.token_is_full_access),
+            ),
+            (
+                "token_permission_ids",
+                string_set(context.token_permission_ids),
+            ),
+            (
+                "token_allows_public_read",
+                CedarValue::from(context.token_allows_public_read),
+            ),
+            ("session_present", CedarValue::from(context.session_present)),
+            ("session_acr", CedarValue::from(context.session_acr)),
+            ("session_amr", string_set(context.session_amr)),
+            (
+                "session_auth_age_present",
+                CedarValue::from(context.session_auth_age_present),
+            ),
+            (
+                "session_auth_age_seconds",
+                CedarValue::from(context.session_auth_age_seconds),
+            ),
+            (
+                "session_mfa_age_present",
+                CedarValue::from(context.session_mfa_age_present),
+            ),
+            (
+                "session_mfa_age_seconds",
+                CedarValue::from(context.session_mfa_age_seconds),
+            ),
+        ],
+        None,
+    )
+}
+
+fn cedar_value_set(values: impl IntoIterator<Item = CedarValue>) -> CedarValue {
+    static EMPTY_SET: OnceLock<CedarValue> = OnceLock::new();
+    let mut values = values.into_iter().peekable();
+    if values.peek().is_none() {
+        EMPTY_SET.get_or_init(|| CedarValue::set([], None)).clone()
+    } else {
+        CedarValue::set(values, None)
+    }
 }
 
 fn restricted_attrs_from_map(
@@ -1473,15 +1246,6 @@ fn entity_uid(entity_type: &str, entity_id: &str) -> Result<EntityUid, String> {
     Ok(EntityUid::from_type_name_and_id(type_name, entity_id))
 }
 
-fn entity_uid_owned(entity_type: &str, entity_id: String) -> Result<EntityUid, String> {
-    let type_name = EntityTypeName::from_str(entity_type)
-        .map_err(|_| "Cedar entity type is invalid".to_owned())?;
-    Ok(EntityUid::from_type_name_and_id(
-        type_name,
-        EntityId::new(entity_id),
-    ))
-}
-
 fn parent_uids(parents: &[EntityParentRef]) -> Result<HashSet<EntityUid>, String> {
     let mut parent_uids = HashSet::with_capacity(parents.len());
     for parent in parents {
@@ -1510,19 +1274,9 @@ fn principal_uid(subject_type: &str, id: &str) -> Result<EntityUid, String> {
     entity_uid(&format!("Authz::{entity_type}"), id)
 }
 
-fn principal_uid_owned(subject_type: &str, id: String) -> Result<EntityUid, String> {
-    let entity_type = subject_entity_type(subject_type);
-    entity_uid_owned(&format!("Authz::{entity_type}"), id)
-}
-
 fn resource_uid(resource_type: &str, id: &str) -> Result<EntityUid, String> {
     let entity_type = crate::schema::to_pascal_case(resource_type);
     entity_uid(&format!("Authz::{entity_type}"), id)
-}
-
-fn resource_uid_owned(resource_type: &str, id: String) -> Result<EntityUid, String> {
-    let entity_type = crate::schema::to_pascal_case(resource_type);
-    entity_uid_owned(&format!("Authz::{entity_type}"), id)
 }
 
 fn subject_entity_type(subject_type: &str) -> String {

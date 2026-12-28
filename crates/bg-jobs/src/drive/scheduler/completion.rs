@@ -46,11 +46,9 @@ impl<E> CompletionBookkeeping<E> {
     pub(super) fn settle(
         &mut self,
         owner: &mut FairDispatchOwner,
-        active_payload_bytes: &mut usize,
         completed_candidate: super::CompletedCandidate<E>,
         permit: FairPermit,
     ) -> JobResult<(), E> {
-        self.stop_starting |= completed_candidate.result.is_err();
         let terminal = matches!(
             &completed_candidate.result,
             Ok(CandidateResult::Completed(_)
@@ -61,8 +59,6 @@ impl<E> CompletionBookkeeping<E> {
         if terminal {
             owner.acknowledge_terminal_projection()?;
         }
-        *active_payload_bytes =
-            active_payload_bytes.saturating_sub(completed_candidate.payload_bytes);
         let order = completed_candidate.order;
         self.completed[order] = Some(completed_candidate);
         Ok(())
@@ -80,7 +76,12 @@ impl<E> CompletionBookkeeping<E> {
             };
             self.next_apply = self.next_apply.saturating_add(1);
             self.reserved_claims = self.reserved_claims.saturating_sub(1);
-            let result = completed_candidate.result?;
+            let Ok(result) = completed_candidate.result else {
+                report.counts.failed += 1;
+                let retry_at = now.checked_add(super::super::constants::FAILED_JOB_PAUSE)?;
+                self.wake_at(retry_at);
+                continue;
+            };
             let pending_at = match &result {
                 CandidateResult::Completed(_)
                 | CandidateResult::DeadLettered
@@ -89,21 +90,18 @@ impl<E> CompletionBookkeeping<E> {
                 | CandidateResult::Retried { not_before } => Some(*not_before),
                 CandidateResult::LeaseConflict
                 | CandidateResult::Unregistered
-                | CandidateResult::Capacity
                 | CandidateResult::Deadline => Some(now),
             };
             if let Some(at) = pending_at {
-                self.future_wake = Some(self.future_wake.map_or(at, |current| current.min(at)));
+                self.wake_at(at);
             }
-            if super::super::candidate::apply_candidate_result(
-                report,
-                result,
-                max_completion_details,
-            ) {
-                self.stop_starting = true;
-            }
+            super::super::candidate::apply_candidate_result(report, result, max_completion_details);
         }
         Ok(())
+    }
+
+    fn wake_at(&mut self, at: Timestamp) {
+        self.future_wake = Some(self.future_wake.map_or(at, |current| current.min(at)));
     }
 }
 
@@ -135,7 +133,7 @@ fn settle_ledger_result<E>(
             let _ = owner.release(permit, FairRelease::Conflict);
             owner.remove_candidate(job_id);
         }
-        CandidateResult::Capacity | CandidateResult::Deadline => {
+        CandidateResult::Deadline => {
             let _ = owner.release(permit, FairRelease::Retry);
         }
     }
@@ -185,12 +183,10 @@ pub(crate) fn apply_buffered_results_for_test() -> DriveReport {
         completed: vec![
             Some(super::CompletedCandidate::<()> {
                 order: 0,
-                payload_bytes: 0,
-                result: Ok(CandidateResult::Capacity),
+                result: Ok(CandidateResult::Deadline),
             }),
             Some(super::CompletedCandidate::<()> {
                 order: 1,
-                payload_bytes: 0,
                 result: Ok(CandidateResult::Completed(test_completion_details())),
             }),
         ],

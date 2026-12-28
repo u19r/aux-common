@@ -16,7 +16,8 @@ mod password;
 pub mod sha256;
 
 pub use api_key::{
-    ApiKeySecretHash, hash_api_key_secret, try_derive_api_key_public_id, verify_api_key_secret,
+    ApiKeySecretHash, api_key_public_id_base32, hash_api_key_secret, try_derive_api_key_public_id,
+    verify_api_key_secret,
 };
 pub use constants::{
     API_KEY_HASH_ALGO, ARGON2_HASH_OUTPUT_BYTES, ARGON2_MEMORY_KIB, ARGON2_PARALLELISM,

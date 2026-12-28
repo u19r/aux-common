@@ -187,8 +187,10 @@ pub struct DriveCounts {
     pub dead_lettered: u32,
     pub cancelled: u32,
     pub lease_conflicts: u32,
-    pub capacity_deferrals: u32,
     pub repair_actions: u32,
+    /// Jobs whose pass ended with an engine or store error. This host leaves
+    /// each of them alone for a short time; the drive goes on.
+    pub failed: u32,
 }
 
 /// Registration-safe details returned by an acknowledged successful completion.

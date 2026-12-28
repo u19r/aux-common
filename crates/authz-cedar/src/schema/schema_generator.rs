@@ -121,12 +121,11 @@ fn add_principal_types(schema: &mut serde_json::Value) {
     let mut principal_attrs = serde_json::Map::new();
     principal_attrs.insert("id".to_string(), cedar_attr(cedar_type("String"), true));
     principal_attrs.insert(
-        "org_id".to_string(),
-        cedar_attr(cedar_type("String"), false),
-    );
-    principal_attrs.insert(
-        "group_id".to_string(),
-        cedar_attr(cedar_type("String"), false),
+        "org_ids".to_string(),
+        cedar_attr(
+            serde_json::json!({ "type": "Set", "element": cedar_type("String") }),
+            false,
+        ),
     );
     schema["Authz"]["entityTypes"]["User"] = serde_json::json!({
         "memberOfTypes": ["Group", "Role", "Org", "Tenant"],
@@ -188,49 +187,14 @@ fn add_resource_entity_type(
         })
         .unwrap_or_default();
 
-    // Standard attributes used by scope conditions
+    // The attributes that scope conditions read.
     attributes.insert(
         "org_id".to_string(),
         cedar_attr(cedar_type("String"), false),
     );
     attributes.insert(
-        "group_id".to_string(),
-        cedar_attr(cedar_type("String"), false),
-    );
-    attributes.insert(
-        "owner_id".to_string(),
-        cedar_attr(cedar_type("String"), false),
-    );
-    attributes.insert(
-        "shared_with".to_string(),
-        cedar_attr(
-            serde_json::json!({ "type": "Set", "element": cedar_type("String") }),
-            false,
-        ),
-    );
-    attributes.insert(
         "is_public".to_string(),
         cedar_attr(cedar_type("Boolean"), false),
-    );
-    attributes.insert(
-        "org_parents".to_string(),
-        cedar_attr(
-            serde_json::json!({
-                "type": "Set",
-                "element": { "type": "String" }
-            }),
-            false,
-        ),
-    );
-    attributes.insert(
-        "group_parents".to_string(),
-        cedar_attr(
-            serde_json::json!({
-                "type": "Set",
-                "element": { "type": "String" }
-            }),
-            false,
-        ),
     );
 
     // Merge context schema properties
@@ -307,9 +271,11 @@ fn internal_context_schema(resource_entity: &str) -> serde_json::Value {
             "token_owner_org_ids": required(serde_json::json!({
                 "type": "Set", "element": { "type": "String" }
             })),
-            "allowed_actions": required(serde_json::json!({
+            "token_is_full_access": required(cedar_type("Boolean")),
+            "token_permission_ids": required(serde_json::json!({
                 "type": "Set", "element": { "type": "String" }
             })),
+            "token_allows_public_read": required(cedar_type("Boolean")),
             "resource_scopes": required(serde_json::json!({
                 "type": "Set",
                 "element": {

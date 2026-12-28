@@ -39,7 +39,10 @@ fn performance_parse_cose_reports_valid_and_bounded_invalid_paths() {
     let invalid_report = invalid_guard.finish();
     alloc_counter::emit_report(&invalid_report).expect("allocation report");
 
-    assert_eq!(valid_result.algorithm, -7);
+    assert_eq!(
+        valid_result.algorithm(),
+        webauthn_core::CoseAlgorithm::Es256
+    );
     assert!(invalid_result.is_err());
 }
 

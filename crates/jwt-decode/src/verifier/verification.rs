@@ -1,8 +1,7 @@
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use jsonwebtoken::{DecodingKey, Header, decode_header};
-use serde::de::DeserializeOwned;
+use jsonwebtoken::{DecodingKey, Header};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::{
@@ -49,9 +48,8 @@ impl JwtVerifier {
         T: DeserializeOwned,
     {
         let compact = CompactToken::try_from(token)?;
-        compact.reject_duplicate_json_members()?;
 
-        let (header, algorithm) = Self::header_with_algorithm(&compact, token)?;
+        let (header, algorithm) = Self::header_with_algorithm(&compact)?;
         self.reject_disallowed_algorithm(algorithm)?;
         Self::reject_header(&header, policy)?;
 
@@ -95,9 +93,8 @@ impl JwtVerifier {
         policy: &VerificationPolicy,
     ) -> Result<Value> {
         let compact = CompactToken::try_from(token)?;
-        compact.reject_duplicate_header_members()?;
 
-        let (header, algorithm) = Self::header_with_algorithm(&compact, token)?;
+        let (header, algorithm) = Self::header_with_algorithm(&compact)?;
         self.reject_disallowed_algorithm(algorithm)?;
         Self::reject_header(&header, policy)?;
 
@@ -126,9 +123,8 @@ impl JwtVerifier {
         T: DeserializeOwned,
     {
         let compact = CompactToken::try_from(token)?;
-        compact.reject_duplicate_header_members()?;
 
-        let (header, algorithm) = Self::header_with_algorithm(&compact, token)?;
+        let (header, algorithm) = Self::header_with_algorithm(&compact)?;
         self.reject_disallowed_algorithm(algorithm)?;
         Self::reject_header(&header, policy)?;
 
@@ -170,9 +166,8 @@ impl JwtVerifier {
         policy: &VerificationPolicy,
     ) -> Result<Value> {
         let compact = CompactToken::try_from(token)?;
-        compact.reject_duplicate_header_members()?;
 
-        let (header, algorithm) = Self::header_with_algorithm(&compact, token)?;
+        let (header, algorithm) = Self::header_with_algorithm(&compact)?;
         self.reject_disallowed_algorithm(algorithm)?;
         Self::reject_header(&header, policy)?;
 
@@ -203,21 +198,25 @@ impl JwtVerifier {
     /// set before the backend parses it, so undecodable values such as
     /// `none` fail with [`JwtDecodeErrorKind::UnsupportedHeader`] instead of
     /// a claims-deserialization error.
-    fn header_with_algorithm(
-        compact: &CompactToken<'_>,
-        token: &str,
-    ) -> Result<(Header, SignatureAlgorithm)> {
-        let decoded = URL_SAFE_NO_PAD
-            .decode(compact.header)
-            .map_err(|_| JwtDecodeError::new(JwtDecodeErrorKind::MalformedToken))?;
-        let value: Value = serde_json::from_slice(&decoded)
-            .map_err(|_| JwtDecodeError::new(JwtDecodeErrorKind::MalformedToken))?;
-        let name = value
-            .get("alg")
-            .and_then(Value::as_str)
+    fn header_with_algorithm(compact: &CompactToken<'_>) -> Result<(Header, SignatureAlgorithm)> {
+        #[derive(Deserialize)]
+        struct AlgorithmName<'a> {
+            #[serde(borrow)]
+            alg: Option<Cow<'a, str>>,
+        }
+        let bytes = compact.decoded_header()?;
+        let name: AlgorithmName<'_> = serde_json::from_slice(&bytes)
+            .map_err(|_| JwtDecodeError::new(JwtDecodeErrorKind::UnsupportedHeader))?;
+        let name = name
+            .alg
+            .as_deref()
             .ok_or_else(|| JwtDecodeError::new(JwtDecodeErrorKind::UnsupportedHeader))?;
         let algorithm = SignatureAlgorithm::try_from_name(name)?;
-        let header = decode_header(token).map_err(Self::map_backend_error)?;
+        let header = serde_json::from_slice(&bytes).map_err(|_| {
+            JwtDecodeError::new(JwtDecodeErrorKind::ClaimsInvalid(
+                ClaimErrorKind::Deserialize,
+            ))
+        })?;
         Ok((header, algorithm))
     }
 
@@ -226,7 +225,7 @@ impl JwtVerifier {
         kid: &str,
         algorithm: SignatureAlgorithm,
         issuer: &str,
-    ) -> Result<DecodingKey> {
+    ) -> Result<Arc<DecodingKey>> {
         if algorithm.is_symmetric() && matches!(self.jwks_source, JwksSource::LocalSymmetric(_)) {
             return self.local_symmetric_decoding_key(kid, algorithm);
         }
@@ -238,7 +237,7 @@ impl JwtVerifier {
         kid: &str,
         algorithm: SignatureAlgorithm,
         issuer: &str,
-    ) -> Result<DecodingKey> {
+    ) -> Result<Arc<DecodingKey>> {
         if algorithm.is_symmetric() && matches!(self.jwks_source, JwksSource::LocalSymmetric(_)) {
             return self.local_symmetric_decoding_key(kid, algorithm);
         }
@@ -249,7 +248,7 @@ impl JwtVerifier {
         &self,
         kid: &str,
         algorithm: SignatureAlgorithm,
-    ) -> Result<DecodingKey> {
+    ) -> Result<Arc<DecodingKey>> {
         if !self.allowed_algorithms.allow_symmetric() {
             return Err(JwtDecodeError::new(
                 JwtDecodeErrorKind::UnsupportedAlgorithm(algorithm),
@@ -257,7 +256,7 @@ impl JwtVerifier {
         }
         let key = self.jwks_source.local_symmetric_key_for(kid)?;
         key.validate_for_algorithm(algorithm)?;
-        Ok(key.decoding_key())
+        Ok(Arc::new(key.decoding_key()))
     }
 
     async fn jwks_decoding_key(
@@ -265,7 +264,7 @@ impl JwtVerifier {
         kid: &str,
         algorithm: SignatureAlgorithm,
         issuer: &str,
-    ) -> Result<DecodingKey> {
+    ) -> Result<Arc<DecodingKey>> {
         let mut document = self.jwks_source.document_for_issuer(issuer).await?;
         if document
             .find_unique_key(kid)
@@ -283,7 +282,7 @@ impl JwtVerifier {
         kid: &str,
         algorithm: SignatureAlgorithm,
         issuer: &str,
-    ) -> Result<DecodingKey> {
+    ) -> Result<Arc<DecodingKey>> {
         let document = self.jwks_source.static_document_for_issuer(issuer)?;
         let allow_symmetric =
             self.allowed_algorithms.allow_symmetric() && self.jwks_source.allows_symmetric_jwks();
@@ -364,6 +363,7 @@ impl JwtVerifier {
         }
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     fn map_backend_error(error: jsonwebtoken::errors::Error) -> JwtDecodeError {
         use jsonwebtoken::errors::ErrorKind;
         let kind = match error.kind() {

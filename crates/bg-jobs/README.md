@@ -140,9 +140,10 @@ immediate continuation and does not advance while the handler runs. A committed 
 successful workflow segment: it resets the retry attempt and age budget for the next segment while
 preserving the execution identity, fencing high-water mark, and checkpoint. This permits one stable
 controller job to perform a sequence of bounded scans without eventually exhausting failure retry
-policy; an explicit job expiry remains a hard bound. Seed that controller at process startup with
-`JobRuntime::ensure_seed` and a `JobSeed`: an existing matching job keeps its current schedule,
-lifecycle state, and checkpoint, while the supplied `scheduled_at` is used only if the job is absent.
+policy; an explicit job expiry remains a hard bound. Register that controller's handler and stable
+seed in `JobCatalog` and call `JobRuntime::ensure_seeds` at process startup. An existing matching job
+keeps its current schedule, lifecycle state and checkpoint; the supplied `scheduled_at` is used only
+if the job is absent.
 The low-level raw enqueue operation remains strict and rejects a replay whose original schedule has
 changed; routine callers should use the typed catalog and runtime facade instead. It is available
 only through the runtime adapter boundary, not through the routine facade.
@@ -156,6 +157,13 @@ binds one immutable definition; a changed definition needs a new ID. Completed c
 retain only their digest and completion bit in the bounded catalog ledger. Dynamic `ensure_seed`
 is active-only: inspect durable application status before enqueueing an already-completed business
 operation, including when dispatch carries an old Pending snapshot.
+
+Register a resident controller's stable seed in `JobCatalog` so the runtime can identify it after
+restart. If downtime outlasts its retry age window, the next claim renews that window only for an
+exactly matching scheduled seed with no outstanding attempts and no explicit expiry. Its checkpoint,
+schedule and execution identity remain intact. Ordinary work, cancelled or terminal jobs, active
+leases and exhausted retries keep their existing lifetime rules. Jobs supplied dynamically through
+`ensure_seed` also keep their ordinary lifetime rules.
 
 Recurring schedule materialization uses the stored catalog cursor after its first initialization.
 Occurrence admission and cursor advancement commit atomically. `control_schedule` updates that
@@ -249,6 +257,9 @@ Install `metrics_observer::MetricsObserver` through the runtime observer. Promet
 | `bg_jobs_running_count` | `queue`, `kind`: active claimed attempts; a drop guard balances starts and finishes. |
 | `bg_worker_items_processed_total` | Continuations carry `queue`, `kind`, and `outcome="continued"`; they are progress, not terminal completions. |
 | `bg_jobs_capacity_limited_total` | Closed `resource` labels identify rejected operation, discovery, payload, or fairness boundaries. These count boundary observations, not unique drives. |
+| `bg_jobs_unserved_oldest_delay_ms` | `namespace`: how long the oldest due job has waited that the observing host has no handler for; zero when there is none. |
+| `bg_jobs_controller_restarts` | `namespace`, `kind`: how often a configured controller died since it last succeeded, from the store. A host reads it every ten minutes and restarts a dead one, after a pause of up to an hour. |
+| `bg_jobs_handler_cuts_total` | `queue`, `kind`, `progressed`: handlers that reached their time limit, and whether they had saved progress since the claim. |
 | `bg_jobs_store_operations_reserved_total` | Worst-case scheduler operation reservations, including unused allowances; failed reservations add nothing. |
 | `bg_jobs_store_operations_total` | Actual dispatched engine store calls by `operation`: `get`, `get_many`, `read_range`, `commit`; includes failed calls and enqueue/recovery/admin work outside drives. Empty bulk reads add nothing. |
 

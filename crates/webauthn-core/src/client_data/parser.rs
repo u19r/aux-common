@@ -55,8 +55,9 @@ impl<'de> serde::Deserialize<'de> for ClientDataFields {
                     ceremony_type: ceremony_type.ok_or_else(|| de::Error::missing_field("type"))?,
                     challenge: challenge.ok_or_else(|| de::Error::missing_field("challenge"))?,
                     origin: origin.ok_or_else(|| de::Error::missing_field("origin"))?,
-                    cross_origin: cross_origin
-                        .ok_or_else(|| de::Error::missing_field("crossOrigin"))?,
+                    // WebAuthn Level 3, section 5.8.1: the member is optional.
+                    // WebKit omits it for a same-origin ceremony.
+                    cross_origin: cross_origin.unwrap_or(false),
                     top_origin,
                 })
             }

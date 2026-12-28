@@ -35,11 +35,24 @@ pub(super) async fn prepare_owner<S: JobStore>(
         }
         return Ok(None);
     }
-    let stop_reason = discovery.stop_reason;
+    let Discovery {
+        candidates: discovered,
+        left_alone,
+        stop_reason,
+        ..
+    } = discovery;
     let mut candidates = BTreeMap::new();
-    let mut owner = build_owner(system, request, discovery.candidates, &mut candidates).await?;
+    let mut owner = build_owner(system, request, discovered, &mut candidates).await?;
     if stop_reason.is_none() {
-        remove_undiscovered_candidates(system, request, &mut owner, &candidates);
+        let known = candidates
+            .keys()
+            .copied()
+            .chain(left_alone.iter().map(|job| job.job_id))
+            .collect();
+        remove_undiscovered_candidates(system, request, &mut owner, &known);
+    }
+    for job in left_alone.iter().filter(|job| job.is_idle) {
+        owner.reconcile_leased_candidate(job.job_id, job.when);
     }
     let conflicts = apply_registration_weights(system, &mut owner);
     candidates.retain(|_, candidate| {
@@ -53,13 +66,12 @@ fn remove_undiscovered_candidates<S: JobStore>(
     system: &JobSystem<S>,
     request: &DriveRequest,
     owner: &mut FairDispatchOwner,
-    candidates: &BTreeMap<JobId, Candidate>,
+    known: &BTreeSet<JobId>,
 ) {
-    let discovered_ids: BTreeSet<_> = candidates.keys().copied().collect();
     let stale_ids: Vec<_> = owner
         .candidate_ids()
         .filter(|job_id| {
-            !discovered_ids.contains(job_id)
+            !known.contains(job_id)
                 && owner_candidate_is_selected(system, request, owner, *job_id)
         })
         .collect();
@@ -135,15 +147,18 @@ async fn load_owner<S: JobStore>(
         candidate_window: request.max_claims(),
         max_concurrency_per_scope: nonzero_u32(u32::from(request.max_concurrency().get())),
         max_rate_per_scope: request.max_claims(),
-        // Low-volume is one aggregate class, independent of the caller's
-        // claim window. Conflicts restore capacity without consuming service,
-        // so no extra allowance is needed to fill a later claim.
-        max_low_volume_service: nonzero_u32(1),
+        // Low-volume is one aggregate class. Half of the concurrency lets a
+        // slow controller run beside the others and leaves room for scopes.
+        max_low_volume_service: nonzero_u32(u32::from(request.max_concurrency().get() / 2)),
         max_payload_bytes: request.max_payload_bytes_in_flight(),
         max_cost_units: nonzero_u16(crate::model::MAX_COST_UNITS),
     })?;
     match FairDispatchOwner::load(system).await? {
-        Some(owner) => Ok(owner),
+        Some(mut owner) => {
+            // The stored value comes from the host that created the owner.
+            owner.set_max_low_volume_service(budget.max_low_volume_service());
+            Ok(owner)
+        }
         None => Ok(FairDispatchOwner::try_new(budget)?),
     }
 }

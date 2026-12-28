@@ -157,7 +157,7 @@ fn given_an_immediate_handler_when_driving_then_no_deadline_sleep_is_scheduled()
 }
 
 #[test]
-fn given_a_scheduler_failure_when_handler_pending_then_error_is_not_deadline() {
+fn given_a_scheduler_failure_when_handler_pending_then_only_its_job_fails() {
     let (started, started_rx) = mpsc::channel();
     let system = never_waking_system_with_scheduler(
         FakeStore::distributed(),
@@ -168,18 +168,15 @@ fn given_a_scheduler_failure_when_handler_pending_then_error_is_not_deadline() {
     block_on(system.enqueue_raw(low_volume_job(24, Timestamp::ZERO), Timestamp::ZERO))
         .expect("enqueue commits");
 
-    let result =
-        block_on(system.drive(drive_request(), Timestamp::ZERO, || MonotonicDeadline::ZERO));
+    let report =
+        block_on(system.drive(drive_request(), Timestamp::ZERO, || MonotonicDeadline::ZERO))
+            .expect("the drive goes on");
 
     started_rx
         .recv()
         .expect("handler starts before scheduler failure");
-    assert!(matches!(
-        result,
-        Err(JobSystemError::WakeScheduler(
-            WakeSchedulerError::Unavailable
-        ))
-    ));
+    assert_eq!(report.counts.failed, 1);
+    assert_ne!(report.stop_reason, DriveStopReason::Deadline);
     assert_eq!(system.active_attempt_count(), 0);
 }
 
@@ -216,13 +213,15 @@ impl JobHandler for CompletionFailureHandler {
         context: ExecutionContext<'a>,
         _payload: &'a [u8],
     ) -> HandlerFuture<'a> {
-        let is_failure = (self.started.fetch_add(1, Ordering::SeqCst) == 0) == self.fail_first;
-        if !is_failure {
+        let order = self.started.fetch_add(1, Ordering::SeqCst);
+        let is_failure = order == usize::from(!self.fail_first);
+        let is_held = order == usize::from(self.fail_first);
+        if is_held {
             *self.pending_job.lock().expect("pending job lock") = Some(context.job_id());
         }
         Box::pin(std::future::poll_fn(move |_| {
             if self.started.load(Ordering::SeqCst) < 2
-                || (!is_failure && !self.release_pending.load(Ordering::SeqCst))
+                || (is_held && !self.release_pending.load(Ordering::SeqCst))
             {
                 return Poll::Pending;
             }
@@ -245,7 +244,7 @@ impl JobHandler for CompletionFailureHandler {
 }
 
 #[test]
-fn given_one_completion_failure_when_another_handler_is_active_then_drive_settles_it_before_returning_error()
+fn given_one_completion_failure_when_others_run_or_wait_then_the_drive_settles_all_of_them()
  {
     for fail_first in [true, false] {
         assert_completion_error_settles_active_handler(fail_first);
@@ -309,7 +308,7 @@ fn assert_completion_error_settles_active_handler(fail_first: bool) {
         max_concurrency: std::num::NonZeroU16::new(2).expect("two handlers"),
         max_payload_bytes_in_flight: std::num::NonZeroUsize::new(1024).expect("payload budget"),
         max_completion_details: 2,
-        max_store_operations: one(512),
+        max_store_operations: one(2048),
         stop_claiming_at: MonotonicDeadline::from_nanos(1_000_000_000),
         finish_by: MonotonicDeadline::from_nanos(u64::MAX),
     })
@@ -325,15 +324,14 @@ fn assert_completion_error_settles_active_handler(fail_first: bool) {
     assert_eq!(system.active_attempt_count(), 1);
     assert_eq!(
         started.load(Ordering::SeqCst),
-        2,
-        "failure stops new intake"
+        3,
+        "one failure does not stop new intake"
     );
 
     release_pending.store(true, Ordering::SeqCst);
-    assert!(matches!(
-        block_on(drive),
-        Err(JobSystemError::UnknownCommit)
-    ));
+    let report = block_on(drive).expect("one failed job does not fail the drive");
+    assert_eq!(report.counts.failed, 1);
+    assert_eq!(report.counts.succeeded, 2);
     assert_eq!(system.active_attempt_count(), 0);
     let completed_job = pending_job
         .lock()
@@ -343,5 +341,4 @@ fn assert_completion_error_settles_active_handler(fail_first: bool) {
         block_on(system.claim(completed_job, Timestamp::ZERO)),
         Err(JobSystemError::NotFound)
     ));
-    assert!(block_on(system.claim(JobId::from([33; 16]), Timestamp::ZERO)).is_ok());
 }

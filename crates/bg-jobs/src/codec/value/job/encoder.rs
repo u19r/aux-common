@@ -76,6 +76,7 @@ fn write_record(writer: &mut Writer, record: &JobRecordV1) -> Result<(), StoreDa
     writer.i64(record.retention_deadline.as_millis());
     write_dedupe(writer, record.deduplication.as_ref())?;
     writer.u64(record.revision);
+    writer.u32(record.restarts);
     Ok(())
 }
 
@@ -230,7 +231,7 @@ fn record_body_capacity(record: &JobRecordV1) -> usize {
     capacity = capacity.saturating_add(checkpoint_capacity(record));
     capacity = capacity.saturating_add(8);
     capacity = capacity.saturating_add(dedupe_capacity(record));
-    capacity.saturating_add(8)
+    capacity.saturating_add(8 + 4)
 }
 
 fn record_identity_capacity(record: &JobRecordV1) -> usize {

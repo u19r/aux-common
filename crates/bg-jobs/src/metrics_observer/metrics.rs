@@ -1,8 +1,11 @@
 use metrics_facade::{CounterMetric, counter};
 
 use crate::{
-    JobEvent, JobObserver, SafeJobErrorEvent, SafeJobErrorKind, budget::DriveStopReason,
-    model::EnqueueDisposition, policy::RetryClass,
+    JobEvent, JobObserver, SafeJobErrorEvent, SafeJobErrorKind,
+    budget::DriveStopReason,
+    model::EnqueueDisposition,
+    observer::{ControllerRestarts, HandlerCut, UnservedJobs},
+    policy::RetryClass,
 };
 
 /// Closed HTTP classes accepted by the first-party observer.
@@ -78,7 +81,7 @@ impl JobObserver for MetricsObserver {
             JobEvent::Claimed { queue, .. } => observe_claimed(queue),
             JobEvent::Completed { queue, .. } => observe_completed(queue),
             JobEvent::Retried { queue, class, .. } => observe_retried(queue, class),
-            JobEvent::DeadLettered { queue, .. } => observe_dead_letter(queue),
+            JobEvent::DeadLettered { queue, kind, .. } => observe_dead_letter(queue, kind),
             JobEvent::LeaseConflict { queue } => observe_lease_conflict(queue),
             JobEvent::StoreError { kind } => count_store_error(kind),
             JobEvent::DriveStopped { reason } => count_stop(reason),
@@ -92,6 +95,22 @@ impl JobObserver for MetricsObserver {
             | JobEvent::Redriven { .. }
             | JobEvent::Repaired { .. } => {}
         }
+    }
+
+    fn observe_unserved(&self, namespace: &crate::Namespace, jobs: UnservedJobs) {
+        super::diagnostics::observe_unserved(namespace, jobs);
+    }
+
+    fn observe_controller(
+        &self,
+        namespace: &crate::Namespace,
+        controller: &ControllerRestarts<'_>,
+    ) {
+        super::diagnostics::observe_controller(namespace, controller);
+    }
+
+    fn observe_handler_cut(&self, cut: &HandlerCut<'_>) {
+        super::diagnostics::observe_handler_cut(cut);
     }
 
     fn observe_error(&self, event: SafeJobErrorEvent) {
@@ -135,7 +154,12 @@ fn observe_retried(queue: crate::QueueName, class: RetryClass) {
     );
 }
 
-fn observe_dead_letter(queue: crate::QueueName) {
+fn observe_dead_letter(queue: crate::QueueName, kind: Option<crate::JobKind>) {
+    counter!(
+        CounterMetric::BgJobsDeadLetteredTotal,
+        "job_kind" => kind.as_ref().map_or("unregistered", crate::JobKind::as_str)
+    )
+    .increment(1);
     count_queue(
         CounterMetric::BgWorkerProcessErrorsTotalMetric,
         &queue,

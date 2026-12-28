@@ -1,15 +1,15 @@
 use serde::{Deserialize, Deserializer, Serialize};
-use utoipa::ToSchema;
 
 use crate::ValidationError;
 
 /// Validated permission identifier (format: {resource_type}:{name}).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, ToSchema)]
-#[schema(
-    value_type = String,
-    pattern = "^[^:]+:[^:]+$",
-    example = "repo:read"
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(
+        value_type = String,
+        pattern = "^[^:]+:[^:]+$",
+        example = "repo:read"
+    ))]
 pub struct PermissionId(String);
 
 impl PermissionId {
@@ -63,44 +63,61 @@ impl<'de> Deserialize<'de> for PermissionId {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PermissionActionRef {
     /// Resource type referenced by this action.
-    #[schema(example = "document", min_length = 1, max_length = 58)]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(example = "document", min_length = 1, max_length = 58)
+    )]
     pub resource_type: String,
     /// Action name referenced by this action.
-    #[schema(example = "read", min_length = 1, max_length = 58)]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(example = "read", min_length = 1, max_length = 58)
+    )]
     pub action_name: String,
 }
 
 /// A permission bundles one or more actions.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Permission {
     /// Permission identifier `{resource_type}:{name}`.
-    #[schema(
-        example = "repo:read",
-        min_length = 3,
-        max_length = 128,
-        pattern = "^[^:]+:[^:]+$"
+    #[cfg_attr(
+        feature = "openapi",
+        schema(
+            example = "repo:read",
+            min_length = 3,
+            max_length = 128,
+            pattern = "^[^:]+:[^:]+$"
+        )
     )]
     pub id: String,
     /// Customer-supplied stable permission name.
-    #[schema(example = "repo_read", min_length = 1, max_length = 58)]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(example = "repo_read", min_length = 1, max_length = 58)
+    )]
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Optional human-readable permission description.
-    #[schema(
-        min_length = 1,
-        max_length = 250,
-        nullable = true,
-        example = "Allows viewing repository metadata and files"
+    #[cfg_attr(
+        feature = "openapi",
+        schema(
+            min_length = 1,
+            max_length = 250,
+            nullable = true,
+            example = "Allows viewing repository metadata and files"
+        )
     )]
     pub description: Option<String>,
     /// Actions allowed by this permission.
-    #[schema(max_items = 500)]
+    #[cfg_attr(feature = "openapi", schema(max_items = 500))]
     pub actions: Vec<PermissionActionRef>,
     /// Explicitly denied actions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schema(max_items = 500)]
+    #[cfg_attr(feature = "openapi", schema(max_items = 500))]
     pub not_actions: Vec<PermissionActionRef>,
 }

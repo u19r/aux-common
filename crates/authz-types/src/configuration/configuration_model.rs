@@ -6,7 +6,6 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use url::Url;
-use utoipa::ToSchema;
 
 use super::{
     action_pattern::{ActionPattern, is_action_name_char},
@@ -37,67 +36,71 @@ pub(super) type ActionPatternExpansionCache =
     HashMap<(String, String), Result<Rc<[ExpandedActionRef]>, ActionPatternExpandError>>;
 
 /// Complete authorization configuration model.
-/// This is what customers send to configure their authorization.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+/// This is what customers send to configure their authorization. The model
+/// carries no version of its own: the publication version is the `ETag` of
+/// `GET /authz/config`, and there is one model format.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ConfigurationModel {
-    /// Schema version for forward compatibility
-    #[serde(default = "default_version")]
-    #[schema(default = 1, minimum = 1, example = 1)]
-    pub version: u32,
-
-    #[schema(max_items = 100)]
+    #[cfg_attr(feature = "openapi", schema(max_items = 100))]
     pub resource_types: Vec<ResourceType>,
-    #[schema(max_items = 1024)]
+    #[cfg_attr(feature = "openapi", schema(max_items = 1024))]
     pub permissions: Vec<Permission>,
-    #[schema(max_items = 200)]
+    #[cfg_attr(feature = "openapi", schema(max_items = 200))]
     pub roles: Vec<Role>,
 
     /// Scope string mappings for API token scoping.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schema(max_items = 200)]
+    #[cfg_attr(feature = "openapi", schema(max_items = 200))]
     pub scope_mappings: Vec<ScopeMappingEntry>,
 
     /// Optional external authn providers (JWT issuers + JWKS) for token-backed
     /// authz.
     #[serde(default)]
-    #[schema(max_items = 5)]
+    #[cfg_attr(feature = "openapi", schema(max_items = 5))]
     pub authn_providers: Vec<AuthnProviderConfig>,
 
     /// Step-up rules for sensitive actions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schema(example = json!([]))]
+    #[cfg_attr(feature = "openapi", schema(example = json!([])))]
     pub step_up_rules: Vec<StepUpRule>,
 
     /// Per-resource step-up configuration.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    #[schema(
-        value_type = std::collections::HashMap<String, StepUpConfig>,
-        example = json!({
-            "document": {
-                "default_rule": "rule_doc_sensitive",
-                "action_rules": { "delete": "rule_doc_delete" }
-            }
-        })
-    )]
+    #[cfg_attr(feature = "openapi", schema(
+            value_type = std::collections::HashMap<String, StepUpConfig>,
+            example = json!({
+                "document": {
+                    "default_rule": "rule_doc_sensitive",
+                    "action_rules": { "delete": "rule_doc_delete" }
+                }
+            })
+        ))]
     pub step_up_config: HashMap<String, StepUpConfig>,
 
     /// Global fallback step-up rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(
-        nullable = true,
-        min_length = 1,
-        max_length = 58,
-        example = "rule_default"
+    #[cfg_attr(
+        feature = "openapi",
+        schema(
+            nullable = true,
+            min_length = 1,
+            max_length = 58,
+            example = "rule_default"
+        )
     )]
     pub default_step_up_rule: Option<String>,
 
     /// Optional description of this configuration version
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(
-        nullable = true,
-        min_length = 1,
-        max_length = 250,
-        example = "Initial policy rollout"
+    #[cfg_attr(
+        feature = "openapi",
+        schema(
+            nullable = true,
+            min_length = 1,
+            max_length = 250,
+            example = "Initial policy rollout"
+        )
     )]
     pub description: Option<String>,
 }
@@ -105,10 +108,6 @@ pub struct ConfigurationModel {
 /// Configuration model that has passed validation.
 #[derive(Debug, Clone)]
 pub struct ValidatedConfigurationModel(ConfigurationModel);
-
-fn default_version() -> u32 {
-    1
-}
 
 impl ConfigurationModel {
     /// Validate and convert into a typestate-checked configuration model.
@@ -365,13 +364,12 @@ impl ConfigurationModel {
                         .unwrap_or_default(),
                     permission.scopes.len(),
                 );
-                if permission.scopes.len() > MAX_ROLE_ENTRY_SCOPES {
-                    errors.push(ValidationError::LimitExceeded {
-                        resource: "role_permission_scopes",
-                        limit: MAX_ROLE_ENTRY_SCOPES,
-                        actual: permission.scopes.len(),
-                    });
-                }
+                validate_entry_scopes(
+                    &mut errors,
+                    "roles[].permissions[].scopes",
+                    "role_permission_scopes",
+                    &permission.scopes,
+                );
             }
             let mut role_action_count = 0_usize;
             for action in &role.actions {
@@ -383,18 +381,12 @@ impl ConfigurationModel {
                 );
                 role_action_count = role_action_count.saturating_add(count);
                 expansion.add_policy_links(count, action.scopes.len());
-                if action.scopes.len() > MAX_ROLE_ENTRY_SCOPES {
-                    errors.push(ValidationError::LimitExceeded {
-                        resource: "role_action_scopes",
-                        limit: MAX_ROLE_ENTRY_SCOPES,
-                        actual: action.scopes.len(),
-                    });
-                }
-                if let Some(limit) = &action.limit
-                    && let Err(error) = limit.validate()
-                {
-                    errors.push(error);
-                }
+                validate_entry_scopes(
+                    &mut errors,
+                    "roles[].actions[].scopes",
+                    "role_action_scopes",
+                    &action.scopes,
+                );
             }
             expansion.add_entry(
                 &mut errors,
@@ -412,19 +404,12 @@ impl ConfigurationModel {
                 );
                 role_not_action_count = role_not_action_count.saturating_add(count);
                 expansion.add_policy_links(count, action.scopes.len());
-                if action.scopes.len() > MAX_ROLE_ENTRY_SCOPES {
-                    errors.push(ValidationError::LimitExceeded {
-                        resource: "role_not_action_scopes",
-                        limit: MAX_ROLE_ENTRY_SCOPES,
-                        actual: action.scopes.len(),
-                    });
-                }
-                if action.limit.is_some() {
-                    errors.push(ValidationError::InvalidFormat {
-                        field: "roles[].not_actions[].limit",
-                        message: "limits are only valid on granting actions".to_string(),
-                    });
-                }
+                validate_entry_scopes(
+                    &mut errors,
+                    "roles[].not_actions[].scopes",
+                    "role_not_action_scopes",
+                    &action.scopes,
+                );
             }
             expansion.add_entry(
                 &mut errors,
@@ -599,10 +584,14 @@ impl ConfigurationModel {
                     message: format!("must be 1..={ID_MAX} characters"),
                 });
             }
-            if !perm_ids.contains(entry.scope.as_str()) {
-                errors.push(ValidationError::ReferenceNotFound {
-                    entity_type: "permission",
-                    id: entry.scope.clone(),
+            if !entry
+                .scope
+                .bytes()
+                .all(|byte| matches!(byte, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
+            {
+                errors.push(ValidationError::InvalidFormat {
+                    field: "scope_mappings[].scope",
+                    message: "must be an OAuth scope token".into(),
                 });
             }
             for perm in &entry.permissions {
@@ -956,6 +945,38 @@ fn validate_resource_scope_types(
     }
 }
 
+/// A role entry without a scope applies nowhere, so an allow would grant
+/// nothing and a deny would refuse nothing. A repeated scope means nothing
+/// and only makes the stored role larger.
+fn validate_entry_scopes(
+    errors: &mut Vec<ValidationError>,
+    field: &'static str,
+    resource: &'static str,
+    scopes: &[Scope],
+) {
+    if scopes.is_empty() {
+        errors.push(ValidationError::InvalidFormat {
+            field,
+            message: "must list at least one scope".into(),
+        });
+    }
+    if scopes.len() > MAX_ROLE_ENTRY_SCOPES {
+        errors.push(ValidationError::LimitExceeded {
+            resource,
+            limit: MAX_ROLE_ENTRY_SCOPES,
+            actual: scopes.len(),
+        });
+        return;
+    }
+    let mut seen = HashSet::with_capacity(scopes.len());
+    if !scopes.iter().all(|scope| seen.insert(scope)) {
+        errors.push(ValidationError::InvalidFormat {
+            field,
+            message: "must not repeat a scope".into(),
+        });
+    }
+}
+
 /// Resource scopes must name the only resource type an entry grants. The
 /// granted resource types are computed only for entries that carry a
 /// resource scope, so ordinary wildcard entries cost nothing here.
@@ -1179,14 +1200,12 @@ fn expand_role_action_refs(
                 matched.resource_type.clone(),
                 matched.action_name.clone(),
                 scope_key.clone(),
-                action_ref.limit.clone(),
             );
             if deduped.insert(key) {
                 expanded.push(RoleActionRef {
                     resource_type: matched.resource_type.clone(),
                     action_name: matched.action_name.clone(),
                     scopes: action_ref.scopes.clone(),
-                    limit: action_ref.limit.clone(),
                 });
             }
         }
@@ -1196,7 +1215,6 @@ fn expand_role_action_refs(
             normalize_name_key(action.resource_type.as_str()),
             normalize_name_key(action.action_name.as_str()),
             role_scope_key(&action.scopes),
-            action.limit.clone(),
         )
     });
     expanded

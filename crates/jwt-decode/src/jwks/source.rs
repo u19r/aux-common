@@ -32,7 +32,13 @@ use crate::{
 #[derive(Clone)]
 pub struct JwksDocument {
     keys: Arc<JwkSet>,
-    decoding_keys: Arc<RwLock<HashMap<String, DecodingKey>>>,
+    decoding_keys: Arc<RwLock<HashMap<String, CachedDecodingKey>>>,
+}
+
+struct CachedDecodingKey {
+    algorithm: SignatureAlgorithm,
+    allow_symmetric: bool,
+    key: Arc<DecodingKey>,
 }
 
 impl std::fmt::Debug for JwksDocument {
@@ -52,6 +58,49 @@ impl JwksDocument {
             .map_err(|_| JwtDecodeError::new(JwtDecodeErrorKind::JwksParse))?;
         let keys = serde_json::from_str::<JwkSet>(json)
             .map_err(|_| JwtDecodeError::new(JwtDecodeErrorKind::JwksParse))?;
+        Self::from_keys(keys)
+    }
+
+    /// Accept a parsed document without an intermediate JSON string or another
+    /// duplicate-member scan. Value maps already contain unique member names.
+    /// Check serialized size, nesting depth and key constraints at this
+    /// boundary.
+    pub fn from_json_value(value: &serde_json::Value) -> Result<Self> {
+        fn check_depth(value: &serde_json::Value, depth: usize) -> bool {
+            match value {
+                serde_json::Value::Array(items) => {
+                    depth < 127 && items.iter().all(|item| check_depth(item, depth + 1))
+                }
+                serde_json::Value::Object(items) => {
+                    depth < 127 && items.values().all(|item| check_depth(item, depth + 1))
+                }
+                _ => true,
+            }
+        }
+        if !check_depth(value, 0) {
+            return Err(JwtDecodeError::new(JwtDecodeErrorKind::JwksParse));
+        }
+        struct DocumentSize(usize);
+        impl std::io::Write for DocumentSize {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes.len() > MAX_JWKS_DOCUMENT_BYTES.saturating_sub(self.0) {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                self.0 += bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        serde_json::to_writer(DocumentSize(0), value)
+            .map_err(|_| JwtDecodeError::new(JwtDecodeErrorKind::JwksParse))?;
+        let keys = serde::Deserialize::deserialize(value)
+            .map_err(|_| JwtDecodeError::new(JwtDecodeErrorKind::JwksParse))?;
+        Self::from_keys(keys)
+    }
+
+    fn from_keys(keys: JwkSet) -> Result<Self> {
         Self::prevalidate(&keys)?;
         Ok(Self {
             keys: Arc::new(keys),
@@ -82,34 +131,45 @@ impl JwksDocument {
         kid: &str,
         algorithm: SignatureAlgorithm,
         allow_symmetric: bool,
-    ) -> Result<DecodingKey> {
-        let jwk = self.find_unique_key(kid)?;
-        KeyPolicy::new(jwk, algorithm, allow_symmetric).validate()?;
-        if let Some(key) = self.cached_decoding_key(kid)? {
-            return Ok(key);
-        }
-
-        let key = DecodingKey::from_jwk(jwk)
-            .map_err(|_| JwtDecodeError::new(JwtDecodeErrorKind::InvalidKey))?;
-        self.store_decoding_key(kid, key.clone())?;
-        Ok(key)
-    }
-
-    fn cached_decoding_key(&self, kid: &str) -> Result<Option<DecodingKey>> {
-        let guard = self
+    ) -> Result<Arc<DecodingKey>> {
+        if let Some(entry) = self
             .decoding_keys
             .read()
-            .map_err(|_| JwtDecodeError::new(JwtDecodeErrorKind::InvalidKey))?;
-        Ok(guard.get(kid).cloned())
-    }
-
-    fn store_decoding_key(&self, kid: &str, key: DecodingKey) -> Result<()> {
-        let mut guard = self
+            .map_err(|_| JwtDecodeError::new(JwtDecodeErrorKind::InvalidKey))?
+            .get(kid)
+            && entry.algorithm == algorithm
+            && entry.allow_symmetric == allow_symmetric
+        {
+            return Ok(Arc::clone(&entry.key));
+        }
+        let jwk = self.find_unique_key(kid)?;
+        KeyPolicy::new(jwk, algorithm, allow_symmetric).validate()?;
+        // The write lock also joins simultaneous first users of this key.
+        // Decoding is CPU-only and the immutable JWK has just passed policy.
+        let mut decoding_keys = self
             .decoding_keys
             .write()
             .map_err(|_| JwtDecodeError::new(JwtDecodeErrorKind::InvalidKey))?;
-        guard.insert(kid.to_owned(), key);
-        Ok(())
+        if let Some(entry) = decoding_keys.get_mut(kid) {
+            // The immutable key bytes are identical even when the current
+            // caller uses a different (just validated) verification policy.
+            entry.algorithm = algorithm;
+            entry.allow_symmetric = allow_symmetric;
+            return Ok(Arc::clone(&entry.key));
+        }
+        let key = Arc::new(
+            DecodingKey::from_jwk(jwk)
+                .map_err(|_| JwtDecodeError::new(JwtDecodeErrorKind::InvalidKey))?,
+        );
+        decoding_keys.insert(
+            kid.to_owned(),
+            CachedDecodingKey {
+                algorithm,
+                allow_symmetric,
+                key: Arc::clone(&key),
+            },
+        );
+        Ok(key)
     }
 
     fn prevalidate(jwks: &JwkSet) -> Result<()> {
@@ -157,6 +217,11 @@ impl JwksSource {
         Ok(Self::Jwks(Arc::new(JwksDocument::from_json_str(
             json.as_ref(),
         )?)))
+    }
+
+    /// Build a static source from an already decoded JSON document.
+    pub fn json_value(value: &serde_json::Value) -> Result<Self> {
+        Ok(Self::Jwks(Arc::new(JwksDocument::from_json_value(value)?)))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

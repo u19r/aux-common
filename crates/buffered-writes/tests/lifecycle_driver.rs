@@ -444,7 +444,7 @@ fn given_no_tokio_runtime_when_start_is_polled_then_return_configuration_error_w
     let writer = BufferedWrites::builder("missing-runtime/v1", sink)
         .build()
         .unwrap();
-    let mut start = Box::pin(writer.start(Lifecycle::tokio()));
+    let mut start = std::pin::pin!(writer.start(Lifecycle::tokio()));
     let waker = futures_util::task::noop_waker();
     let mut context = std::task::Context::from_waker(&waker);
     assert!(matches!(

@@ -23,8 +23,8 @@ pub(crate) async fn expire_job<S: JobStore>(
     now: Timestamp,
 ) -> JobResult<ExpiryResult, S::Error> {
     let (_, encoded, record) = load_job(system, job_id).await?;
-    let expired =
-        record.expires_at.is_some_and(|expiry| expiry <= now) || record.retention_deadline <= now;
+    let expired = record.expires_at.is_some_and(|expiry| expiry <= now)
+        || (record.retention_deadline <= now && !system.can_resume_resident_schedule(&record)?);
     match record.state.clone() {
         JobState::Leased(lease) if lease.expires_at <= now => {
             LeaseExpiration::load(system, encoded, record, now)
@@ -54,10 +54,10 @@ async fn expire_scheduled<S: JobStore>(
             crate::transition::TransitionConflict::LeaseLost,
         )
         .await?;
-    system.observe(crate::observer::JobEvent::DeadLettered {
-        queue: record.queue,
-        outcome: OutcomeCode::try_new("expired").map_err(JobSystemError::Validation)?,
-    });
+    system.observe_dead_letter(
+        &record,
+        OutcomeCode::try_new("expired").map_err(JobSystemError::Validation)?,
+    );
     Ok(ExpiryResult::DeadLettered)
 }
 
@@ -163,10 +163,7 @@ impl LeaseRecovery {
                 ExpiryResult::Cancelled
             }
             Self::DeadLettered { code, .. } => {
-                system.observe(crate::observer::JobEvent::DeadLettered {
-                    queue: record.queue.clone(),
-                    outcome: code.clone(),
-                });
+                system.observe_dead_letter(record, code.clone());
                 ExpiryResult::DeadLettered
             }
         }

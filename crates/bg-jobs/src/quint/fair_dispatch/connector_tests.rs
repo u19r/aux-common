@@ -323,3 +323,127 @@ fn live_authority_candidate_is_rejected_by_the_real_owner() {
         super::types::CommandResult::FairRejected(projection.transition.clone())
     );
 }
+
+#[test]
+fn given_selection_and_release_when_observed_then_command_capacity_precedes_durable_changes() {
+    let mut driver = FairDispatchDriver::default();
+    for action in ["FairSelect", "FairRelease"] {
+        let before = driver.projection_for_test().clone();
+        driver.apply_action_for_test(action).unwrap();
+        let after = driver.projection_for_test().clone();
+        let scope = &before.scopes[&after.transition.scope];
+        let primary = &before.scopes[&scope.primary];
+        assert_eq!(after.transition.permits, scope.permits);
+        assert_eq!(after.transition.rate, scope.rate);
+        assert_eq!(after.transition.in_flight, scope.in_flight);
+        assert_eq!(after.transition.primary_permits, primary.permits);
+        assert_eq!(after.transition.primary_rate, primary.rate);
+        assert_eq!(after.transition.primary_in_flight, primary.in_flight);
+        let current = &after.scopes[&after.transition.scope];
+        if action == "FairSelect" {
+            assert_eq!(current.permits, scope.permits - 1);
+            assert_eq!(current.rate, scope.rate - 1);
+            assert_eq!(current.in_flight, scope.in_flight + 1);
+        } else {
+            assert_eq!(current.permits, scope.permits + 1);
+            assert_eq!(current.in_flight, scope.in_flight - 1);
+        }
+        driver.apply_action_for_test("mbtObserve").unwrap();
+        assert_eq!(driver.projection_for_test(), &after);
+    }
+}
+
+#[test]
+fn given_absent_secondary_job_when_batch_is_rejected_then_its_declared_identity_is_reported() {
+    use super::types::{Command, FairOutcome, JobId, Priority, Scope};
+    let mut driver = FairDispatchDriver::default();
+    let before = driver.projection_for_test().clone();
+    let first = driver.actual_candidate(JobId::JobB).unwrap();
+    let second = driver.actual_candidate(JobId::JobC).unwrap();
+    driver
+        .apply_model_command(Command::FairBatchStart {
+            first,
+            second,
+            capacity: 3,
+        })
+        .unwrap();
+    let after = driver.projection_for_test();
+    assert_eq!(after.transition.outcome, FairOutcome::SelectionRejected);
+    assert_eq!(after.transition.job, JobId::JobC);
+    assert_eq!(after.transition.scope, Scope::ScopeA1);
+    assert_eq!(after.transition.priority, Priority::Bulk);
+    assert_eq!(after.transition.registered_cost, 1);
+    assert_eq!(
+        after.transition.permits,
+        before.scopes[&Scope::ScopeA1].permits
+    );
+    assert_eq!(after.jobs, before.jobs);
+    assert_eq!(after.scopes, before.scopes);
+}
+
+#[test]
+fn given_an_ordinary_live_claim_when_batch_result_is_rejected_then_normal_release_still_succeeds() {
+    use super::types::{BatchResult, Command, FairOutcome, JobId, JobState, SelectInput};
+    let mut driver = FairDispatchDriver::default();
+    let candidate = driver.actual_candidate(JobId::JobA).unwrap();
+    driver
+        .apply_model_command(Command::FairSelect(SelectInput { candidate, now: 0 }))
+        .unwrap();
+    let before = driver.projection_for_test().clone();
+    driver
+        .apply_model_command(Command::FairBatchItem {
+            job: JobId::JobA,
+            result: BatchResult::ItemSuccess,
+        })
+        .unwrap();
+    let rejected = driver.projection_for_test();
+    assert_eq!(rejected.transition.outcome, FairOutcome::SelectionRejected);
+    assert_eq!(rejected.jobs, before.jobs);
+    assert_eq!(rejected.scopes, before.scopes);
+    let candidate = driver.actual_candidate(JobId::JobA).unwrap();
+    driver
+        .apply_model_command(Command::FairRelease {
+            candidate,
+            result: BatchResult::ItemRetry,
+        })
+        .unwrap();
+    let released = driver.projection_for_test();
+    assert_eq!(released.transition.outcome, FairOutcome::ClaimReleased);
+    assert_eq!(released.jobs[&JobId::JobA].state, JobState::RetryWaiting);
+}
+
+#[test]
+fn given_scheduled_or_retry_head_when_block_is_repeated_then_same_block_is_applied_idempotently() {
+    use super::types::{
+        BatchResult, BlockReason, Command, FairOutcome, JobId, ResultClass, SelectInput,
+    };
+    for is_retry in [false, true] {
+        let mut driver = FairDispatchDriver::default();
+        if is_retry {
+            let candidate = driver.actual_candidate(JobId::JobA).unwrap();
+            driver
+                .apply_model_command(Command::FairSelect(SelectInput { candidate, now: 0 }))
+                .unwrap();
+            let candidate = driver.actual_candidate(JobId::JobA).unwrap();
+            driver
+                .apply_model_command(Command::FairRelease {
+                    candidate,
+                    result: BatchResult::ItemRetry,
+                })
+                .unwrap();
+        }
+        let command = Command::FairBlock {
+            job: JobId::JobA,
+            reason: BlockReason::RateLimitedHead,
+        };
+        driver.apply_model_command(command.clone()).unwrap();
+        let before = driver.projection_for_test().clone();
+        driver.apply_model_command(command).unwrap();
+        let after = driver.projection_for_test();
+        assert_eq!(after.transition.outcome, FairOutcome::RateBlocked);
+        assert_eq!(after.transition.class, ResultClass::AppliedClass);
+        assert_eq!(after.jobs, before.jobs);
+        assert_eq!(after.scopes, before.scopes);
+        assert_eq!(after.orders, before.orders);
+    }
+}

@@ -112,8 +112,18 @@ impl Default for TenantHttpRequestConfig {
 
 #[derive(Clone)]
 pub struct TenantHttpClient {
+    transport: Arc<TenantTransport>,
+}
+
+// The pool, resolver and destination policy always travel together. Each
+// request builder can outlive the caller without copying the allowlist.
+struct TenantTransport {
     tenant_id: String,
-    config: TenantHttpRequestConfig,
+    allowed_domains: Vec<AllowedDomain>,
+    max_content_length: usize,
+    max_response_length: usize,
+    timeout: Duration,
+    max_redirects: usize,
     http: HttpClient,
     ssrf: Arc<SsrfProtector>,
 }
@@ -264,8 +274,8 @@ impl TenantHttpClientBuilder {
         }
 
         let ssrf_config = SsrfProtectionConfig {
-            allowed_schemes: self.config.allowed_schemes.clone(),
-            allowed_ports: self.config.allowed_ports.clone(),
+            allowed_schemes: self.config.allowed_schemes,
+            allowed_ports: self.config.allowed_ports,
             max_dns_addresses: self.config.max_dns_addresses,
             allow_loopback_ips: self.config.allow_loopback_ips,
         };
@@ -290,10 +300,16 @@ impl TenantHttpClientBuilder {
         let http = HttpClient::with_client_and_observer(client, self.retry, self.observer);
 
         Ok(TenantHttpClient {
-            tenant_id: self.tenant_id,
-            config: self.config,
-            http,
-            ssrf,
+            transport: Arc::new(TenantTransport {
+                tenant_id: self.tenant_id,
+                allowed_domains: self.config.allowed_domains,
+                max_content_length: self.config.max_content_length,
+                max_response_length: self.config.max_response_length,
+                timeout: self.config.timeout,
+                max_redirects: self.config.max_redirects,
+                http,
+                ssrf,
+            }),
         })
     }
 }
@@ -311,31 +327,34 @@ impl TenantHttpClient {
 
     #[must_use]
     pub fn tenant_id(&self) -> &str {
-        &self.tenant_id
+        &self.transport.tenant_id
     }
 
     pub fn request<U: reqwest::IntoUrl>(&self, method: Method, url: U) -> TenantRequestBuilder {
-        TenantRequestBuilder::new(self.clone(), self.http.inner().request(method, url))
+        TenantRequestBuilder::new(
+            self.clone(),
+            self.transport.http.inner().request(method, url),
+        )
     }
 
     pub fn get<U: reqwest::IntoUrl>(&self, url: U) -> TenantRequestBuilder {
-        TenantRequestBuilder::new(self.clone(), self.http.inner().get(url))
+        TenantRequestBuilder::new(self.clone(), self.transport.http.inner().get(url))
     }
 
     pub fn post<U: reqwest::IntoUrl>(&self, url: U) -> TenantRequestBuilder {
-        TenantRequestBuilder::new(self.clone(), self.http.inner().post(url))
+        TenantRequestBuilder::new(self.clone(), self.transport.http.inner().post(url))
     }
 
     pub fn put<U: reqwest::IntoUrl>(&self, url: U) -> TenantRequestBuilder {
-        TenantRequestBuilder::new(self.clone(), self.http.inner().put(url))
+        TenantRequestBuilder::new(self.clone(), self.transport.http.inner().put(url))
     }
 
     pub fn patch<U: reqwest::IntoUrl>(&self, url: U) -> TenantRequestBuilder {
-        TenantRequestBuilder::new(self.clone(), self.http.inner().patch(url))
+        TenantRequestBuilder::new(self.clone(), self.transport.http.inner().patch(url))
     }
 
     pub fn delete<U: reqwest::IntoUrl>(&self, url: U) -> TenantRequestBuilder {
-        TenantRequestBuilder::new(self.clone(), self.http.inner().delete(url))
+        TenantRequestBuilder::new(self.clone(), self.transport.http.inner().delete(url))
     }
 
     pub async fn execute_request(&self, builder: RequestBuilder) -> Result<HttpResponse> {
@@ -352,9 +371,9 @@ impl TenantHttpClient {
                 reason: SSRF_BLOCKED_HOST_HEADER,
             });
         }
-        validate_request_size(&request, self.config.max_content_length)?;
-        let budget = request.timeout().map_or(self.config.timeout, |timeout| {
-            (*timeout).min(self.config.timeout)
+        validate_request_size(&request, self.transport.max_content_length)?;
+        let budget = request.timeout().map_or(self.transport.timeout, |timeout| {
+            (*timeout).min(self.transport.timeout)
         });
         let deadline = deadline_after(budget);
         let mut dispatched = false;
@@ -381,29 +400,28 @@ impl TenantHttpClient {
         let mut redirects = 0usize;
 
         loop {
-            let url = current.url().clone();
-            self.validate_url(&url, deadline).await?;
-
-            let Some(attempt) = current.try_clone() else {
-                let response = self.http.execute_attempts(current, Some(deadline)).await?;
-                if response.status().is_redirection() {
-                    return Err(HttpRequestError::RequestNotCloneable);
-                }
-                return Ok(response.with_max_body_size(Some(self.config.max_response_length)));
+            self.validate_url(current.url(), deadline).await?;
+            let next = if redirects < self.transport.max_redirects {
+                current.try_clone()
+            } else {
+                None
             };
-
-            let response = self.http.execute_attempts(attempt, Some(deadline)).await?;
+            let response = self
+                .transport
+                .http
+                .execute_attempts(current, Some(deadline))
+                .await?;
             if !response.status().is_redirection() {
-                return Ok(response.with_max_body_size(Some(self.config.max_response_length)));
+                return Ok(response.with_max_body_size(Some(self.transport.max_response_length)));
             }
             *dispatched = true;
-
-            if redirects >= self.config.max_redirects {
+            if redirects >= self.transport.max_redirects {
                 return Err(HttpRequestError::RedirectBlocked {
                     reason: REDIRECT_BLOCKED_TOO_MANY,
                 });
             }
-
+            current = next.ok_or(HttpRequestError::RequestNotCloneable)?;
+            let url = current.url();
             let status = response.status();
             if status != StatusCode::TEMPORARY_REDIRECT && status != StatusCode::PERMANENT_REDIRECT
             {
@@ -424,13 +442,8 @@ impl TenantHttpClient {
                 .join(location)
                 .map_err(|_| HttpRequestError::InvalidUrl)?;
 
-            let mut next_request = current
-                .try_clone()
-                .ok_or(HttpRequestError::RequestNotCloneable)?;
-            *next_request.url_mut() = next_url.clone();
-
-            if !same_origin(&url, &next_url) {
-                let reason = if !same_host_and_port(&url, &next_url) {
+            if !same_origin(url, &next_url) {
+                let reason = if !same_host_and_port(url, &next_url) {
                     REDIRECT_BLOCKED_HOST_MISMATCH
                 } else {
                     REDIRECT_BLOCKED_SCHEME_CHANGE
@@ -438,7 +451,7 @@ impl TenantHttpClient {
                 return Err(HttpRequestError::RedirectBlocked { reason });
             }
 
-            current = next_request;
+            *current.url_mut() = next_url;
             redirects += 1;
         }
     }
@@ -455,7 +468,7 @@ impl TenantHttpClient {
                 url::Host::Domain(_) => None,
             };
             if let Some(ip) = ip_literal
-                && !(self.config.allow_loopback_ips && ip.is_loopback())
+                && !(self.transport.ssrf.config.allow_loopback_ips && ip.is_loopback())
             {
                 return Err(HttpRequestError::SsrfBlocked {
                     reason: SSRF_BLOCKED_IP_LITERAL,
@@ -463,13 +476,16 @@ impl TenantHttpClient {
             }
         }
 
-        if match_allowlisted_domain(host, &self.config.allowed_domains).is_none() {
+        if match_allowlisted_domain(host, &self.transport.allowed_domains).is_none() {
             return Err(HttpRequestError::SsrfBlocked {
                 reason: SSRF_BLOCKED_DOMAIN_NOT_ALLOWLISTED,
             });
         }
 
-        self.ssrf.resolve_and_validate(url, deadline).await?;
+        self.transport
+            .ssrf
+            .resolve_and_validate(url, deadline)
+            .await?;
         Ok(())
     }
 }
@@ -599,8 +615,10 @@ impl SsrfProtector {
         let allow_loopback_ips = self.config.allow_loopback_ips;
         Box::pin(async move {
             let mut addrs = resolving.await?.take(max_dns_addresses).collect::<Vec<_>>();
-            validate_resolved_addresses(&mut addrs, allow_loopback_ips)
+            validate_resolved_addresses(addrs.iter().copied(), allow_loopback_ips)
                 .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
+            addrs.sort_by_key(SocketAddr::ip);
+            addrs.dedup();
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
     }
@@ -660,19 +678,23 @@ impl SsrfProtector {
             .map_err(|_| HttpRequestError::SsrfBlocked {
                 reason: SSRF_BLOCKED_DNS_FAILURE,
             })?;
-        // `resolve_capped` materializes only the bounded, validated result;
-        // preflight only needs to consume that proof, not copy it again.
-        let _ = tokio::time::timeout_at(deadline, self.resolve_capped(name))
+        // Preflight only checks the bounded answers. The connector still
+        // resolves and validates its own addresses before using them.
+        let addrs = tokio::time::timeout_at(deadline, self.resolver.resolve(name))
             .await
             .map_err(|_| HttpRequestError::SsrfBlocked {
                 reason: SSRF_BLOCKED_DNS_TIMEOUT,
             })?
-            .map_err(|error| HttpRequestError::SsrfBlocked {
-                reason: error
-                    .downcast_ref::<SsrfResolutionError>()
-                    .map_or(SSRF_BLOCKED_DNS_FAILURE, |error| error.reason()),
+            .map_err(|_| HttpRequestError::SsrfBlocked {
+                reason: SSRF_BLOCKED_DNS_FAILURE,
             })?;
-        Ok(())
+        validate_resolved_addresses(
+            addrs.take(self.config.max_dns_addresses),
+            self.config.allow_loopback_ips,
+        )
+        .map_err(|error| HttpRequestError::SsrfBlocked {
+            reason: error.reason(),
+        })
     }
 }
 
@@ -706,19 +728,14 @@ impl std::fmt::Display for SsrfResolutionError {
 impl std::error::Error for SsrfResolutionError {}
 
 fn validate_resolved_addresses(
-    addrs: &mut Vec<SocketAddr>,
+    addrs: impl Iterator<Item = SocketAddr>,
     allow_loopback_ips: bool,
 ) -> std::result::Result<(), SsrfResolutionError> {
-    if addrs.is_empty() {
+    let mut addrs = addrs.peekable();
+    if addrs.peek().is_none() {
         return Err(SsrfResolutionError::Empty);
     }
-
-    addrs.sort_by_key(SocketAddr::ip);
-    addrs.dedup();
-    if addrs
-        .iter()
-        .any(|addr| is_blocked_ip(addr.ip(), allow_loopback_ips))
-    {
+    if addrs.any(|addr| is_blocked_ip(addr.ip(), allow_loopback_ips)) {
         return Err(SsrfResolutionError::Reserved);
     }
     Ok(())
@@ -800,17 +817,14 @@ pub(crate) fn match_allowlisted_domain<'a>(
     host: &str,
     domains: &'a [AllowedDomain],
 ) -> Option<&'a AllowedDomain> {
-    let host = host.to_ascii_lowercase();
     let mut best: Option<&AllowedDomain> = None;
 
-    // `build` admits only canonical lowercase entries, so they compare as-is.
+    let host = host.as_bytes();
     for domain in domains {
-        let candidate = domain.host.as_str();
-        let matches = host == candidate
-            || (domain.allow_subdomains
-                && host
-                    .strip_suffix(candidate)
-                    .is_some_and(|prefix| prefix.ends_with('.')));
+        let candidate = domain.host.as_bytes();
+        let (prefix, suffix) = host.split_at(host.len().saturating_sub(candidate.len()));
+        let matches = (prefix.is_empty() || (domain.allow_subdomains && prefix.ends_with(b".")))
+            && suffix.eq_ignore_ascii_case(candidate);
         if !matches {
             continue;
         }

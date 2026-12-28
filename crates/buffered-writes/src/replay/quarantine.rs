@@ -58,8 +58,8 @@ impl ReplayQuarantine<'_> {
             truncated: false,
             completed_operation_ids: &self.completed_ids,
         };
-        // The flag's two spellings differ by one byte; measure the longer one.
-        record.truncated = true;
+        // Measure overhead with `false`, the longer spelling of the flag, so
+        // either final value fits.
         let overhead = encode_record(&record)?.len();
         let prefix_bytes = (limit.saturating_sub(overhead) / 4).saturating_mul(3);
         if prefix_bytes == 0 {

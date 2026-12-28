@@ -160,12 +160,6 @@ impl PermissionSet {
 
         let mut rendered = self.claims.clone();
         if !self.permissions.is_empty() {
-            if rendered.contains_key("permissions") {
-                return Err(ValidationError::InvalidFormat {
-                    field: "permissions",
-                    message: "permissions is reserved for the permission identifiers".to_string(),
-                });
-            }
             rendered.insert(
                 "permissions".to_string(),
                 Value::Array(
@@ -211,6 +205,12 @@ impl PermissionSet {
             if !permissions.insert(permission) {
                 return Err(ValidationError::DuplicateId(permission.clone()));
             }
+        }
+        if self.claims.contains_key("permissions") {
+            return Err(ValidationError::InvalidFormat {
+                field: "permissions",
+                message: "permissions is reserved for the permission identifiers".to_string(),
+            });
         }
         if self.claims.len() > MAX_PERMISSION_SET_CLAIMS {
             return Err(ValidationError::LimitExceeded {

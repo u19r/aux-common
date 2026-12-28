@@ -1,10 +1,11 @@
+use futures_util::{TryFutureExt as _, future::Either};
+
 use super::state::Engine;
 use crate::{
     batch::AdmittedRecord,
     buffer::BufferAppendRequest,
     configuration::{
-        Admission, AdmissionStatus, BackpressurePolicy, Deadline, DurabilityClass, OperationId,
-        WriteOptions,
+        Admission, AdmissionStatus, Deadline, DurabilityClass, OperationId, WriteOptions,
     },
     constants::DEFAULT_SUBMIT_TIMEOUT,
     error::{BufferError, WriteError},
@@ -13,14 +14,13 @@ use crate::{
 };
 
 impl<T: Send + Sync + 'static> Engine<T> {
-    pub(crate) async fn admit_factory(
+    pub(crate) fn admit_factory(
         &self,
         create: impl FnOnce() -> Result<T, crate::EncodeError> + Send,
         options: WriteOptions,
-    ) -> Result<Admission, WriteError> {
+    ) -> impl Future<Output = Result<Admission, WriteError>> {
         self.admit_with_factory(create, options)
-            .await
-            .inspect_err(|error| self.observe_admission_rejection(error))
+            .inspect_err(move |error| self.observe_admission_rejection(error))
     }
 
     async fn admit_with_factory(
@@ -30,24 +30,43 @@ impl<T: Send + Sync + 'static> Engine<T> {
     ) -> Result<Admission, WriteError> {
         let (_submission, mut admission) = self.admissions.begin(self.cfg.capacity.item_limit())?;
         let deadline = self.admission_deadline(&options)?;
-        let mut reservation = self
-            .reserve_staging(deadline, options.operation_id())
+        // Keep the capacity check, encoding and append under one turn. Only
+        // the first successful capacity check may construct the caller's item.
+        let turn = self
+            .complete_engine_operation(deadline, || self.admission_turn.lock())
+            .await
+            .ok_or_else(|| WriteError::DeadlineExceeded {
+                operation_id: options.operation_id().cloned(),
+                accepted: false,
+            })?;
+        let mut available = self
+            .reserve_staging_bytes(deadline, options.operation_id())
             .await?;
         if self.admissions.is_closed() {
             return Err(WriteError::Closed);
         }
-        let record = self
-            .prepare_staged_record(
-                create().map_err(WriteError::Encode)?,
-                options,
-                deadline,
-                &mut reservation,
-            )
-            .await?;
+        let mut record;
+        {
+            let item = create().map_err(WriteError::Encode)?;
+            self.check_staging_deadline(deadline, options.operation_id())?;
+            record = self.create_admission_record(&item, options)?;
+            loop {
+                self.check_staging_deadline(deadline, Some(&record.operation_id))?;
+                match self.encode_staged_record(&item, &mut record, available) {
+                    Ok(()) => break,
+                    Err(WriteError::Full) => {
+                        let id = Some(&record.operation_id);
+                        self.wait_for_capacity(deadline, id).await?;
+                        available = self.reserve_staging_bytes(deadline, id).await?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         let append_res = self
             .append_with_backpressure(&record, deadline, &mut admission)
             .await?;
-        drop(reservation);
+        drop(turn);
         drop(admission);
         self.finish_admission(record, append_res, deadline).await
     }
@@ -69,21 +88,15 @@ impl<T: Send + Sync + 'static> Engine<T> {
     pub(super) fn create_admission_record(
         &self,
         item: &T,
-        mut options: WriteOptions,
+        options: WriteOptions,
     ) -> Result<AdmittedRecord, WriteError> {
-        if options.scope().is_none()
-            && let Some(extractor) = &self.cfg.scope_extractor
-        {
-            options = options.with_scope(extractor(item)?);
-        }
-        let operation_id = options
-            .operation_id()
-            .cloned()
-            .unwrap_or_else(OperationId::generate_v7);
-        let scope = options
-            .scope()
-            .cloned()
-            .unwrap_or_else(|| self.default_scope.clone());
+        let (operation_id, scope) = options.into_identity();
+        let scope = match (scope, &self.cfg.scope_extractor) {
+            (Some(scope), _) => scope,
+            (None, Some(extractor)) => extractor(item)?,
+            (None, None) => self.default_scope.clone(),
+        };
+        let operation_id = operation_id.unwrap_or_else(OperationId::generate_v7);
         Ok(AdmittedRecord {
             operation_id,
             scope,
@@ -94,36 +107,38 @@ impl<T: Send + Sync + 'static> Engine<T> {
         })
     }
 
-    async fn finish_admission(
+    // Drop the payload before synchronous delivery waits for its receipt.
+    // Only its size and fingerprint are needed after the append.
+    fn finish_admission(
         &self,
         record: AdmittedRecord,
         append_res: crate::buffer::BufferAppendResult,
         deadline: Deadline,
-    ) -> Result<Admission, WriteError> {
+    ) -> impl Future<Output = Result<Admission, WriteError>> {
         let bytes = record.payload.len();
         let admission = if self.mode_and_health().0 == DeliveryMode::Synchronous {
             let fingerprint = record.admission_fingerprint();
-            self.settle_synchronous_submission(
+            Either::Left(self.settle_synchronous_submission(
                 record.operation_id,
                 append_res.watermark,
                 deadline,
                 fingerprint,
-            )
-            .await?
+            ))
         } else {
             self.flush_signal.notify();
-            Admission::new(
+            Either::Right(std::future::ready(Ok(Admission::new(
                 AdmissionStatus::Buffered,
                 append_res.durability,
                 record.operation_id,
-            )
+            ))))
         };
-        self.cfg.observer.observe(WriteEvent::Admitted {
-            status: admission.status(),
-            durability: admission.durability(),
-            bytes,
-        });
-        Ok(admission)
+        admission.inspect_ok(move |value| {
+            self.cfg.observer.observe(WriteEvent::Admitted {
+                status: value.status(),
+                durability: value.durability(),
+                bytes,
+            });
+        })
     }
 
     fn observe_admission_rejection(&self, error: &WriteError) {
@@ -157,10 +172,7 @@ impl<T: Send + Sync + 'static> Engine<T> {
     ) -> Result<crate::buffer::BufferAppendResult, WriteError> {
         loop {
             match self.append_once(record, deadline, admission).await {
-                Err(WriteError::Full)
-                    if self.cfg.capacity.backpressure_policy()
-                        == BackpressurePolicy::WaitUntilDeadline =>
-                {
+                Err(WriteError::Full) => {
                     self.wait_for_capacity(deadline, Some(&record.operation_id))
                         .await?;
                 }
@@ -247,7 +259,9 @@ impl<T: Send + Sync + 'static> Engine<T> {
                 accepted: true,
             });
         }
-        let report = self.flush_turn(Some(watermark), true, deadline).await;
+        // Only synchronous delivery needs the flush state. Buffered callers
+        // should not reserve the entire delivery loop in their futures.
+        let report = Box::pin(self.flush_turn(Some(watermark), true, deadline)).await;
         let status = self
             .inspect_admission(&operation_id, deadline)
             .await

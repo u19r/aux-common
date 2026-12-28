@@ -836,3 +836,41 @@ fn given_permission_map_when_entry_count_exceeds_limit_then_decoding_rejects_it(
     // Then unbounded resource buckets cannot consume arbitrary memory.
     assert!(error.contains("map exceeds maximum of 1000 entries"));
 }
+
+#[test]
+fn given_typed_and_bare_selected_resources_when_reading_ids_then_each_entry_names_one_resource() {
+    // Given typed, colliding-literal and bare entries under one bucket, and a
+    // seeded-style bare id that only looks typed.
+    fn selection(selected: &[&str], buckets: &[&str]) -> FineGrainedScopes {
+        FineGrainedScopes {
+            resource_selection: ResourceSelection::Selected,
+            selected_resources: selected.iter().map(ToString::to_string).collect(),
+            resource_permissions: buckets
+                .iter()
+                .map(|bucket| (bucket.to_string(), vec![format!("{bucket}:read")]))
+                .collect(),
+            org_permissions: HashMap::new(),
+        }
+    }
+    fn ids<'a>(scopes: &'a FineGrainedScopes, resource_type: &'a str) -> Vec<&'a str> {
+        scopes.selected_ids_for(resource_type).collect()
+    }
+    let single = selection(
+        &["document:doc_1", "document:document:doc_2", "doc_3"],
+        &["document"],
+    );
+    let seeded = selection(&["repo:acme-corp/api"], &["repository"]);
+    let multi = selection(&["doc_3", "project:p_1"], &["document", "project"]);
+
+    // When the selected ids are read per resource type, then a typed entry
+    // names only its unprefixed id, a literal colon id needs its own type
+    // prefix, and a bare id applies only to a single bucket.
+    assert_eq!(
+        ids(&single, "document"),
+        ["doc_1", "document:doc_2", "doc_3"]
+    );
+    assert!(ids(&single, "project").is_empty());
+    assert_eq!(ids(&seeded, "repository"), ["repo:acme-corp/api"]);
+    assert_eq!(ids(&multi, "project"), ["p_1"]);
+    assert!(ids(&multi, "document").is_empty());
+}

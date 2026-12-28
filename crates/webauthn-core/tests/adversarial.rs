@@ -49,6 +49,7 @@ fn adversarial_deterministic_arbitrary_bytes_never_panic() {
                 authenticator_data: &bytes,
                 signature: &bytes,
                 credential_public_key_cose: &bytes,
+                credential_algorithm: webauthn_core::CoseAlgorithm::Es256,
                 credential_id: b"credential",
                 previous_sign_count: 0,
                 policy: &policy,

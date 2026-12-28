@@ -24,6 +24,7 @@ mod seed_tests;
 mod wire_tests;
 
 pub(crate) use admission::CatalogAdmission;
+pub(crate) use constants::MAX_CATALOG_ATTEMPTS;
 pub use definition::JobCatalog;
 pub use manifest::CatalogManifest;
 pub use revision::CatalogRevision;

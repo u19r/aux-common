@@ -33,6 +33,11 @@ impl std::fmt::Debug for ApiKeySecretHash {
 
 impl ApiKeySecretHash {
     #[must_use]
+    pub fn into_parts(self) -> (&'static str, String, String) {
+        (self.algo, self.salt_b64, self.hash_b64)
+    }
+
+    #[must_use]
     pub const fn algo(&self) -> &'static str {
         self.algo
     }
@@ -77,22 +82,23 @@ pub fn verify_api_key_secret(
     if salt_b64.len() != API_KEY_SALT_B64_BYTES || expected_b64.len() != API_KEY_DIGEST_B64_BYTES {
         return false;
     }
-    let Ok(salt) = URL_SAFE_NO_PAD.decode(salt_b64) else {
-        return false;
-    };
-    let Ok(expected) = URL_SAFE_NO_PAD.decode(expected_b64) else {
-        return false;
-    };
-    if salt.len() != API_KEY_SALT_BYTES || expected.len() != API_KEY_DIGEST_BYTES {
+    let mut salt = [0_u8; API_KEY_SALT_BYTES];
+    let mut expected = [0_u8; API_KEY_DIGEST_BYTES];
+    if URL_SAFE_NO_PAD.decode_slice(salt_b64, &mut salt) != Ok(API_KEY_SALT_BYTES)
+        || URL_SAFE_NO_PAD.decode_slice(expected_b64, &mut expected) != Ok(API_KEY_DIGEST_BYTES)
+    {
         return false;
     }
-    if URL_SAFE_NO_PAD.encode(&salt) != salt_b64
-        || URL_SAFE_NO_PAD.encode(&expected) != expected_b64
+    let mut canonical = [0_u8; API_KEY_DIGEST_B64_BYTES];
+    if URL_SAFE_NO_PAD.encode_slice(salt, &mut canonical) != Ok(API_KEY_SALT_B64_BYTES)
+        || &canonical[..API_KEY_SALT_B64_BYTES] != salt_b64.as_bytes()
+        || URL_SAFE_NO_PAD.encode_slice(expected, &mut canonical) != Ok(API_KEY_DIGEST_B64_BYTES)
+        || canonical.as_slice() != expected_b64.as_bytes()
     {
         return false;
     }
     let mut hasher = Sha3_512::new();
-    hasher.update(&salt);
+    hasher.update(salt);
     hasher.update(secret);
     let calculated = hasher.finalize();
     calculated[..].ct_eq(&expected).into()
@@ -107,10 +113,22 @@ pub fn try_derive_api_key_public_id(
     if truncate_len == 0 || truncate_len > 52 {
         return Err(HashError::InvalidApiKeyEncoding);
     }
+    let mut encoded = api_key_public_id_base32(secret, hmac_key);
+    let prefix = encoded
+        .get_mut(..truncate_len)
+        .ok_or(HashError::InvalidApiKeyEncoding)?;
+    prefix.make_ascii_lowercase();
+    std::str::from_utf8(prefix)
+        .map(str::to_owned)
+        .map_err(|_| HashError::InvalidApiKeyEncoding)
+}
+
+/// Uppercase RFC 4648 base32 bytes for callers that store a fixed prefix
+/// inline.
+#[must_use]
+pub fn api_key_public_id_base32(secret: &[u8], hmac_key: &[u8]) -> [u8; 52] {
     let tag = crate::sha256::hmac_sha256(hmac_key, secret);
-    let encoded = BASE32_NOPAD.encode(&tag).to_ascii_lowercase();
+    let mut encoded = [0_u8; 52];
+    BASE32_NOPAD.encode_mut(&tag, &mut encoded);
     encoded
-        .get(..truncate_len)
-        .map(ToOwned::to_owned)
-        .ok_or(HashError::InvalidApiKeyEncoding)
 }

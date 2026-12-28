@@ -295,9 +295,6 @@ pub(crate) async fn dead_letter_claim<S: JobStore>(
             crate::transition::TransitionConflict::LeaseLost,
         )
         .await?;
-    system.observe(crate::observer::JobEvent::DeadLettered {
-        queue: claim.record().queue.clone(),
-        outcome: code.clone(),
-    });
+    system.observe_dead_letter(claim.record(), code.clone());
     Ok(OutcomeResult::DeadLettered { code })
 }

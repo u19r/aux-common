@@ -180,6 +180,42 @@ pub(crate) async fn retry_claim<S: JobStore>(
     Ok(OutcomeResult::Retried { class, not_before })
 }
 
+/// The last attempt after which the policy still allows a claim.
+fn last_open_attempt(policy: crate::policy::RetryPolicy) -> std::num::NonZeroU32 {
+    let open = u32::from(policy.maximum_attempts().get()).saturating_sub(1);
+    std::num::NonZeroU32::new(open).unwrap_or(std::num::NonZeroU32::MIN)
+}
+
+/// Retries a handler that its time limit cut before it saved new progress. A
+/// job uses an attempt, as after any failure. A periodic controller keeps its
+/// last attempt and its longest delay instead: its work has no other owner, and
+/// the cuts are counted for the operator.
+pub(crate) async fn retry_cut_claim<S: JobStore>(
+    system: &JobSystem<S>,
+    mut claim: ClaimedJob,
+    now: Timestamp,
+) -> JobResult<OutcomeResult, S::Error> {
+    if exhaustion_reason(&claim, now).is_some() && system.is_resident_controller(claim.record()) {
+        let record = claim.record_mut();
+        let policy = record.policy.retry_policy;
+        record.retention_deadline = now.checked_add(policy.maximum_age())?;
+        if let Some(attempts) = &mut record.attempts {
+            attempts.first_attempt_at = now;
+            attempts.attempts = attempts.attempts.min(last_open_attempt(policy));
+        }
+    }
+    let outcome_code = code("drive_deadline")?;
+    retry_claim(
+        system,
+        claim,
+        RetryClass::Transient,
+        None,
+        outcome_code,
+        now,
+    )
+    .await
+}
+
 fn prepare_retry_record(
     claim: &mut ClaimedJob,
     now: Timestamp,

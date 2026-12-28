@@ -13,7 +13,7 @@ use crate::{
 /// Applies one handler outcome after validating it at the lifecycle boundary.
 pub(crate) async fn apply_outcome<S: JobStore>(
     system: &JobSystem<S>,
-    claim: ClaimedJob,
+    mut claim: ClaimedJob,
     outcome: JobOutcome,
     now: Timestamp,
 ) -> JobResult<OutcomeResult, S::Error> {
@@ -25,7 +25,11 @@ pub(crate) async fn apply_outcome<S: JobStore>(
         JobOutcome::Continue {
             not_before,
             checkpoint,
-        } => continue_claim(system, claim, not_before, checkpoint, now).await,
+        } => {
+            // The handler itself succeeded, so an earlier death is over.
+            claim.record_mut().restarts = 0;
+            continue_claim(system, claim, not_before, checkpoint, now).await
+        }
         JobOutcome::Retry {
             class,
             not_before,

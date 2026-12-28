@@ -272,6 +272,30 @@ impl<E> fmt::Display for JobSystemError<E> {
     }
 }
 
+impl<E> JobSystemError<E> {
+    /// The closed category that observers may export.
+    pub(crate) fn safe_kind(&self) -> crate::observer::SafeJobErrorKind {
+        use crate::observer::SafeJobErrorKind;
+        match self {
+            Self::Store(_) => SafeJobErrorKind::StoreUnavailable,
+            Self::UnknownCommit | Self::ClaimPublicationUnacknowledged => {
+                SafeJobErrorKind::UnknownCommit
+            }
+            Self::LeaseConflict | Self::LeaseLost => SafeJobErrorKind::LeaseLost,
+            Self::PayloadCorrupt | Self::StoreData(_) => SafeJobErrorKind::PayloadCorrupt,
+            Self::UnregisteredHandler => SafeJobErrorKind::UnregisteredHandler,
+            Self::Validation(_)
+            | Self::StoreContract(_)
+            | Self::WakeScheduler(_)
+            | Self::JobIdConflict
+            | Self::CatalogConflict
+            | Self::NotFound
+            | Self::UnsupportedOutcome
+            | Self::EntropyUnavailable => SafeJobErrorKind::InvariantViolation,
+        }
+    }
+}
+
 impl<E: fmt::Debug + fmt::Display + 'static> std::error::Error for JobSystemError<E> {}
 
 impl<E> From<ValidationError> for JobSystemError<E> {

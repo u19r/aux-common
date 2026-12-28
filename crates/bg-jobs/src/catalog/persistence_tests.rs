@@ -58,23 +58,24 @@ fn given_shared_manifest_when_another_worker_initializes_then_it_performs_no_dur
 }
 
 #[test]
-fn given_current_catalog_when_stale_or_inconsistent_workers_initialize_then_they_cannot_replace_it()
+fn given_current_catalog_when_older_or_inconsistent_workers_initialize_then_they_do_not_replace_it()
 {
     let store = FakeStore::new();
     block_on(configured_system(store.clone(), 2, &[1, 2]).initialize_catalog()).unwrap();
     let before = store.snapshot().unwrap();
-    for (revision, ids) in [(1, vec![1, 2]), (2, vec![1])] {
-        assert!(matches!(
-            block_on(configured_system(store.clone(), revision, &ids).initialize_catalog()),
-            Err(JobSystemError::CatalogConflict)
-        ));
-        assert_eq!(store.snapshot().unwrap(), before);
-    }
-    block_on(configured_system(store.clone(), 3, &[2, 3]).initialize_catalog()).unwrap();
+    block_on(configured_system(store.clone(), 1, &[1, 2]).initialize_catalog())
+        .expect("an older worker starts beside the newer catalog");
+    assert_eq!(store.snapshot().unwrap(), before);
     assert!(matches!(
-        block_on(configured_system(store, 2, &[1, 2]).initialize_catalog()),
+        block_on(configured_system(store.clone(), 2, &[1]).initialize_catalog()),
         Err(JobSystemError::CatalogConflict)
     ));
+    assert_eq!(store.snapshot().unwrap(), before);
+    block_on(configured_system(store.clone(), 3, &[2, 3]).initialize_catalog()).unwrap();
+    let newer = store.snapshot().unwrap();
+    block_on(configured_system(store.clone(), 2, &[1, 2]).initialize_catalog())
+        .expect("a rolled back worker starts beside the newer catalog");
+    assert_eq!(store.snapshot().unwrap(), newer);
 }
 
 #[test]

@@ -20,6 +20,10 @@ use crate::{
     request_trace_layer,
 };
 
+// Installing a subscriber changes the process-wide interest cache for the
+// same HTTP span. Keep captures separate while each request is in flight.
+static HTTP_LOG_CAPTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[test]
 fn tracing_config_given_default_security_opt_in_then_contains_redaction_blocklist() {
     let config = TracingConfig::with_default_security();
@@ -79,6 +83,10 @@ fn slow_thresholds_given_operation_override_then_uses_override() {
     let thresholds =
         SlowOperationThresholds::new(500, BTreeMap::from([("GET /health".to_string(), 20)]));
 
+    assert!(Arc::ptr_eq(
+        &thresholds.overrides,
+        &thresholds.clone().overrides
+    ));
     assert_eq!(thresholds.threshold_ms_for("GET /health"), 20);
     assert_eq!(thresholds.threshold_ms_for("GET /other"), 500);
 }
@@ -150,6 +158,7 @@ async fn capture_request_log_for_uri(
     )
     .expect("wide log layer");
     let subscriber = tracing_subscriber::registry().with(layer);
+    let _capture = HTTP_LOG_CAPTURE.lock().await;
     let _default = tracing::subscriber::set_default(subscriber);
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -183,6 +192,7 @@ async fn capture_request_log_for_uri(
 #[tokio::test]
 async fn given_slow_operation_with_cost_collection_when_request_finishes_then_cost_headers_are_bounded()
  {
+    let _capture = HTTP_LOG_CAPTURE.lock().await;
     // Given a matched route, an explicit request identifier, and a threshold
     // that forces logging.
     let with_cost = run_slow_operation(true, StatusCode::OK).await;
@@ -242,6 +252,7 @@ async fn given_server_error_when_request_trace_layer_classifies_response_then_fa
         .layer(request_trace_layer());
 
     // Given a response classified as a server failure.
+    let _capture = HTTP_LOG_CAPTURE.lock().await;
     let _default = tracing::subscriber::set_default(subscriber);
     let response = router
         .oneshot(
@@ -272,7 +283,6 @@ async fn run_slow_operation(collect_cost: bool, status: StatusCode) -> axum::res
                 (status, "response-body")
             }),
         )
-        .layer(request_trace_layer())
         .layer(middleware::from_fn_with_state(
             SlowOperationLogState {
                 thresholds: SlowOperationThresholds::new(0, BTreeMap::new()),
@@ -283,7 +293,9 @@ async fn run_slow_operation(collect_cost: bool, status: StatusCode) -> axum::res
                 },
             },
             crate::slow_operation_log,
-        ));
+        ))
+        .layer(crate::RequestOperationLayer)
+        .layer(request_trace_layer());
 
     router
         .oneshot(
@@ -346,6 +358,7 @@ fn pending_response_body(polls: Arc<std::sync::atomic::AtomicUsize>) -> Body {
 #[tokio::test]
 async fn given_cost_collection_when_response_returns_then_settled_snapshot_is_available_without_parsing_headers()
  {
+    let _capture = HTTP_LOG_CAPTURE.lock().await;
     let response = run_slow_operation(true, StatusCode::OK).await;
     let settled = response
         .extensions()
@@ -410,4 +423,218 @@ async fn given_snapshot_collection_when_response_is_finalized_then_costs_are_ava
     assert!(snapshot.wall_ms.is_finite());
     assert!(snapshot.wall_ms >= 0.0);
     assert_eq!(snapshot.response_bytes, Some(7));
+}
+
+#[tokio::test]
+async fn given_trace_headers_when_logged_then_the_response_has_the_same_trace_and_span() {
+    for parent in [
+        None,
+        Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+    ] {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let lines = Arc::clone(&captured);
+        let layer = WideLogLayer::new_with_sink(
+            &TracingConfig::with_default_security(),
+            Arc::new(move |line: String| lines.lock().unwrap().push(line)),
+        )
+        .unwrap();
+        let _capture = HTTP_LOG_CAPTURE.lock().await;
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        let router = Router::new()
+            .route("/trace", get(|| async { StatusCode::NO_CONTENT }))
+            .layer(middleware::from_fn_with_state(
+                SlowOperationLogState::default(),
+                crate::slow_operation_log,
+            ))
+            .layer(request_trace_layer());
+        let mut request = Request::builder()
+            .uri("/trace")
+            .header("x-request-id", "request-1");
+        if let Some(parent) = parent {
+            request = request.header("traceparent", parent);
+        }
+        let response = router
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let trace_id = response.headers()["x-trace-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let forwarded = response.headers()["traceparent"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        drop(response);
+        let entries = captured.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        let entry: serde_json::Value = serde_json::from_str(&entries[0]).unwrap();
+        assert_eq!(entry["trace_id"], trace_id);
+        assert_eq!(entry["attributes"]["request_id"], "request-1");
+        let parts = forwarded.split('-').collect::<Vec<_>>();
+        assert_eq!(entry["trace_id"], parts[1]);
+        assert_eq!(entry["span_id"], parts[2]);
+        if let Some(parent) = parent {
+            assert_eq!(parts[1], parent.split('-').nth(1).unwrap());
+            assert_ne!(parts[2], parent.split('-').nth(2).unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn given_warn_filter_when_operation_is_slow_then_the_event_identifies_the_request_without_a_span()
+ {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let lines = Arc::clone(&captured);
+    let layer = WideLogLayer::new_with_sink(
+        &TracingConfig::with_default_security(),
+        Arc::new(move |line: String| lines.lock().unwrap().push(line)),
+    )
+    .unwrap();
+    let _capture = HTTP_LOG_CAPTURE.lock().await;
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::LevelFilter::WARN)
+            .with(layer),
+    );
+    let response = run_slow_operation(true, StatusCode::OK).await;
+    let headers = response.headers();
+    let entries = captured.lock().unwrap();
+    assert_eq!(entries.len(), 1);
+    let entry: serde_json::Value = serde_json::from_str(&entries[0]).unwrap();
+    let traceparent = headers["traceparent"].to_str().unwrap();
+    assert_eq!(entry["trace_id"], headers["x-trace-id"].to_str().unwrap());
+    assert_eq!(entry["span_id"], traceparent.split('-').nth(2).unwrap());
+    assert_eq!(
+        entry["attributes"]["request_id"],
+        headers["x-request-id"].to_str().unwrap()
+    );
+    assert_eq!(entry["attributes"]["operation_name"], "GET /users/{id}");
+    assert!(entry["attributes"].get("target").is_none());
+    assert!(entry["attributes"].get("name").is_none());
+    assert!(!entries[0].contains("src/"));
+}
+
+#[tokio::test]
+async fn given_inherited_work_when_costs_settle_then_all_http_durations_stop_before_the_wait() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let lines = Arc::clone(&captured);
+    let layer = WideLogLayer::new_with_sink(
+        &TracingConfig::with_default_security(),
+        Arc::new(move |line: String| lines.lock().unwrap().push(line)),
+    )
+    .unwrap();
+    let _capture = HTTP_LOG_CAPTURE.lock().await;
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    let router = Router::new()
+        .route(
+            "/deferred",
+            get(|| async {
+                tokio::spawn(metrics_facade::inherit_request_cost(async {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }));
+                StatusCode::OK
+            }),
+        )
+        .layer(middleware::from_fn_with_state(
+            SlowOperationLogState {
+                thresholds: SlowOperationThresholds::new(40, BTreeMap::new()),
+                cost_collection: crate::RequestCostCollection::Headers,
+            },
+            crate::slow_operation_log,
+        ))
+        .layer(request_trace_layer());
+    let started = std::time::Instant::now();
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/deferred")
+                .header("x-request-id", "request-cost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let wall: f64 = response.headers()["x-aux-cost-wall-ms"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let elapsed = response
+        .extensions()
+        .get::<crate::http_metrics::ResponseReady>()
+        .unwrap()
+        .0;
+    assert!((wall - elapsed.as_secs_f64() * 1000.0).abs() <= 0.001);
+    assert!(started.elapsed().saturating_sub(elapsed) >= Duration::from_millis(45));
+    drop(response);
+    let entries = captured.lock().unwrap();
+    assert_eq!(entries.len(), 1);
+    let entry: serde_json::Value = serde_json::from_str(&entries[0]).unwrap();
+    assert_eq!(
+        entry["attributes"]["duration_ms"],
+        elapsed.as_millis() as u64
+    );
+    assert_eq!(entry["severity_text"], "INFO");
+}
+
+#[tokio::test]
+async fn scoped_service_attributes_dispatch_and_polls_then_restores_outer_operation() {
+    use metrics_facade::RequestOperation;
+    use tower::{Layer as _, Service as _};
+
+    let service = tower::service_fn(|_: Request<Body>| {
+        let current = RequestOperation::current().unwrap();
+        assert_eq!(&*current, "GET _unmatched");
+        async move {
+            tokio::task::yield_now().await;
+            assert!(Arc::ptr_eq(&current, &RequestOperation::current().unwrap()));
+            assert!(
+                tokio::spawn(async { RequestOperation::current() })
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            Ok::<_, std::convert::Infallible>(())
+        }
+    });
+    let mut service = crate::RequestOperationLayer.layer(service);
+    RequestOperation::from("POST /outer")
+        .scope(async {
+            let request = Request::builder()
+                .uri("/private/id")
+                .body(Body::empty())
+                .unwrap();
+            let response = service.ready().await.unwrap().call(request);
+            assert_eq!(RequestOperation::current().as_deref(), Some("POST /outer"));
+            response.await.unwrap();
+            assert_eq!(RequestOperation::current().as_deref(), Some("POST /outer"));
+        })
+        .await;
+    assert!(RequestOperation::current().is_none());
+}
+
+#[tokio::test]
+async fn nested_logger_uses_its_own_template_when_outer_operation_differs() {
+    let app = Router::new()
+        .route("/inner/{id}", get(|| async { StatusCode::OK }))
+        .layer(middleware::from_fn_with_state(
+            SlowOperationLogState {
+                cost_collection: crate::RequestCostCollection::Headers,
+                ..Default::default()
+            },
+            crate::slow_operation_log,
+        ));
+    let request = Request::builder()
+        .uri("/inner/private")
+        .body(Body::empty())
+        .unwrap();
+    let response = metrics_facade::RequestOperation::from("GET /outer")
+        .scope(app.oneshot(request))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.headers()["x-aux-cost-operation"],
+        "GET /inner/{id}"
+    );
 }

@@ -767,3 +767,77 @@ async fn given_rotation_cache_invalidation_and_unknown_kid_when_scripted_then_fe
         .await
         .expect("known key still verifies after unknown-key rejection");
 }
+
+#[test]
+fn given_parsed_document_when_constructing_source_then_matches_string_boundary() {
+    let valid: Value = serde_json::from_str(&jwks()).unwrap();
+    let mut blank = valid.clone();
+    blank["keys"][0]["kid"] = serde_json::json!("");
+    let mut duplicate = valid.clone();
+    duplicate["keys"]
+        .as_array_mut()
+        .unwrap()
+        .push(valid["keys"][0].clone());
+    for value in [
+        valid,
+        blank,
+        duplicate,
+        serde_json::json!({"keys":[]}),
+        serde_json::json!({"keys":true}),
+        serde_json::json!({"keys":[],"padding":"\\\"".repeat(super::MAX_JWKS_DOCUMENT_BYTES)}),
+    ] {
+        let direct = JwksDocument::from_json_value(&value);
+        let parsed = JwksDocument::from_json_str(&value.to_string());
+        assert_eq!(
+            direct.as_ref().err().map(|error| error.kind()),
+            parsed.as_ref().err().map(|error| error.kind())
+        );
+        if let (Ok(direct), Ok(parsed)) = (direct, parsed) {
+            let a = direct.find_unique_key("test-key");
+            let b = parsed.find_unique_key("test-key");
+            assert_eq!(
+                a.as_ref().err().map(|error| error.kind()),
+                b.as_ref().err().map(|error| error.kind())
+            );
+        }
+    }
+}
+
+#[test]
+fn given_parsed_document_when_nesting_crosses_parser_limit_then_matches_string_boundary() {
+    for depth in [124, 125, 126, 127, 128, 129] {
+        let mut value: Value = serde_json::from_str(&jwks()).unwrap();
+        value["padding"] = (0..depth).fold(Value::Null, |child, _| serde_json::json!([child]));
+        assert_eq!(
+            JwksDocument::from_json_value(&value).is_ok(),
+            JwksDocument::from_json_str(&value.to_string()).is_ok(),
+            "depth {depth}"
+        );
+    }
+}
+
+#[test]
+fn given_parsed_signing_key_when_verifying_token_then_preserves_signature_and_claim_checks() {
+    let value: Value = serde_json::from_str(&jwks()).unwrap();
+    let verifier = JwtVerifier::builder()
+        .jwks_source(JwksSource::json_value(&value).unwrap())
+        .clock(Arc::new(FixedClock))
+        .build()
+        .unwrap();
+    let encoded = token(valid_claims());
+    assert_eq!(
+        verifier
+            .verify_static_json_claims_only(&encoded, &policy())
+            .unwrap()["sub"],
+        "subject"
+    );
+    let mut changed = valid_claims();
+    changed.registered.iss = "https://other.example".into();
+    assert_eq!(
+        verifier
+            .verify_static_json_claims_only(&token(changed), &policy())
+            .unwrap_err()
+            .kind(),
+        &JwtDecodeErrorKind::IssuerMismatch
+    );
+}

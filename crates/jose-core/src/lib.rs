@@ -17,7 +17,9 @@ mod key_material;
 #[cfg(feature = "native")]
 pub use compact_jwe::JweRecipient;
 #[cfg(feature = "native")]
-pub use compact_jws::{CompactJws, PreparedJwsInput, finish_compact_jws};
+pub use compact_jws::{
+    CompactJws, EncodedJwsHeader, PreparedJwsInput, finish_compact_jws, finish_compact_jws_owned,
+};
 pub use error::JoseError;
 #[cfg(feature = "native")]
 pub use header::{JwsAlgorithm, ProtectedHeader};

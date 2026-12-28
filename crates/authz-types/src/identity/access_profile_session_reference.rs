@@ -11,7 +11,9 @@ use super::constants::{
 ///
 /// The access-profile session remains the authority ceiling. This reference
 /// contains only the fields needed to revalidate the selected session and
-/// prove that related OAuth records use the same profile revision.
+/// prove that related OAuth records use the same profile revision. Its reader
+/// refuses an unknown field also in a stored row, because it could not enforce
+/// that restriction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccessProfileSessionReference {
     session_id: String,

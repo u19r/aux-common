@@ -3,8 +3,8 @@ use std::time::Duration;
 use metrics_facade::{CounterMetric, GaugeMetric, HistogramMetric, counter, gauge, histogram};
 
 use crate::{
-    ids::{JobKind, QueueName},
-    observer::{CapacityResource, StoreOperation},
+    ids::{JobKind, Namespace, QueueName},
+    observer::{CapacityResource, ControllerRestarts, HandlerCut, StoreOperation, UnservedJobs},
 };
 
 pub(super) fn observe_attempt_started(queue: QueueName, kind: JobKind, due_delay: Duration) {
@@ -33,4 +33,24 @@ pub(super) fn observe_store_call(operation: StoreOperation) {
 
 pub(super) fn observe_continued(queue: QueueName, kind: JobKind) {
     counter!(CounterMetric::BgWorkerItemsProcessedTotalMetric, "queue" => queue.as_str(), "kind" => kind.as_str(), "outcome" => "continued").increment(1);
+}
+
+/// Set by every discovery, also to zero, so that the gauge falls once a host
+/// that can run the job is back.
+pub(super) fn observe_unserved(namespace: &Namespace, jobs: UnservedJobs) {
+    let namespace = String::from_utf8_lossy(namespace.as_bytes()).into_owned();
+    gauge!(GaugeMetric::BgJobsUnservedOldestDelayMs, "namespace" => namespace)
+        .set(jobs.oldest.as_secs_f64() * 1000.0);
+}
+
+/// Set at every check, also to zero, so that the gauge falls after a success.
+pub(super) fn observe_controller(namespace: &Namespace, controller: &ControllerRestarts<'_>) {
+    let namespace = String::from_utf8_lossy(namespace.as_bytes()).into_owned();
+    gauge!(GaugeMetric::BgJobsControllerRestarts, "namespace" => namespace, "kind" => controller.kind.as_str())
+        .set(f64::from(controller.restarts));
+}
+
+pub(super) fn observe_handler_cut(cut: &HandlerCut<'_>) {
+    let progressed = if cut.progressed { "true" } else { "false" };
+    counter!(CounterMetric::BgJobsHandlerCutsTotal, "queue" => cut.queue.as_str(), "kind" => cut.kind.as_str(), "progressed" => progressed).increment(1);
 }

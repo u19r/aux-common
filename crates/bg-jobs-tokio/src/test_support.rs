@@ -19,6 +19,11 @@ pub fn runtime_builder<S: JobStore>(
     crate::runtime::JobRuntime::builder(store, catalog, budget)
 }
 
+/// The health of `workers` queue workers, of which `stuck` no longer react.
+pub fn queue_health(workers: std::num::NonZeroUsize, stuck: usize) -> crate::QueueHealth {
+    crate::QueueHealth::with_stuck(workers, stuck)
+}
+
 /// Returns a fresh clock fixed at the zero origin for tests that only need a
 /// stable timestamp and do not need to advance time.
 pub fn deterministic_clock() -> Arc<dyn JobClock> {

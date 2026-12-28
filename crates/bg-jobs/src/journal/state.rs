@@ -1,14 +1,17 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Mutex, atomic::AtomicU8},
+    time::Duration,
 };
 
 use bytes::Bytes;
 
+use super::constants::{SLOT_COUNT, TAKEOVER_GRACE};
 use crate::{
     error::{StoreContractError, StoreDataError},
     ids::{CommitOperationId, LeaseToken},
     store::StoreKey,
+    time::MonotonicDeadline,
 };
 
 #[derive(Default)]
@@ -16,6 +19,11 @@ pub(crate) struct CommitJournal {
     pub(super) next_slot: AtomicU8,
     pub(super) active: Mutex<BTreeSet<LeaseToken>>,
     reconciled: Mutex<BTreeMap<u8, Slot>>,
+    /// Commands of this worker that ended without a known outcome. Nobody else
+    /// drives them, so they need no takeover grace.
+    abandoned: Mutex<BTreeSet<LeaseToken>>,
+    /// Commands of other workers, with the time this worker first saw each.
+    observed: Mutex<BTreeMap<u8, (Head, MonotonicDeadline)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +79,14 @@ impl Slot {
 pub(super) struct ActiveCommand<'a> {
     journal: &'a CommitJournal,
     token: LeaseToken,
+    is_settled: bool,
+}
+
+impl ActiveCommand<'_> {
+    /// Records that the outcome is known, so nothing is left to recover.
+    pub(super) fn settled(mut self) {
+        self.is_settled = true;
+    }
 }
 
 impl CommitJournal {
@@ -111,6 +127,7 @@ impl CommitJournal {
         Ok(ActiveCommand {
             journal: self,
             token,
+            is_settled: false,
         })
     }
 
@@ -121,12 +138,75 @@ impl CommitJournal {
             .map_err(|_| StoreContractError::CommitJournalUnavailable)?
             .contains(&token))
     }
+
+    /// Returns how long this worker must still leave the command alone, or
+    /// `None` when it may take it over now.
+    pub(super) fn takeover_delay(
+        &self,
+        slot: &Slot,
+        token: LeaseToken,
+        now: MonotonicDeadline,
+    ) -> Result<Option<Duration>, StoreContractError> {
+        let abandoned = self
+            .abandoned
+            .lock()
+            .map_err(|_| StoreContractError::CommitJournalUnavailable)?;
+        if abandoned.contains(&token) {
+            return Ok(None);
+        }
+        drop(abandoned);
+        let mut observed = self
+            .observed
+            .lock()
+            .map_err(|_| StoreContractError::CommitJournalUnavailable)?;
+        let seen = observed
+            .entry(slot.index)
+            .and_modify(|seen| {
+                if seen.0 != slot.head {
+                    *seen = (slot.head, now);
+                }
+            })
+            .or_insert((slot.head, now));
+        let waited = now.remaining_until(seen.1);
+        Ok(TAKEOVER_GRACE
+            .checked_sub(waited)
+            .filter(|left| !left.is_zero()))
+    }
+
+    /// Starts a new grace for a slot whose takeover was tried, so that a
+    /// command that cannot be finished does not use up every drive.
+    pub(super) fn forget_observation(
+        &self,
+        slot: &Slot,
+        token: LeaseToken,
+    ) -> Result<(), StoreContractError> {
+        self.abandoned
+            .lock()
+            .map_err(|_| StoreContractError::CommitJournalUnavailable)?
+            .remove(&token);
+        self.observed
+            .lock()
+            .map_err(|_| StoreContractError::CommitJournalUnavailable)?
+            .remove(&slot.index);
+        Ok(())
+    }
 }
 
 impl Drop for ActiveCommand<'_> {
     fn drop(&mut self) {
         if let Ok(mut active) = self.journal.active.lock() {
             active.remove(&self.token);
+        }
+        if self.is_settled {
+            return;
+        }
+        if let Ok(mut abandoned) = self.journal.abandoned.lock() {
+            // Tokens that never reached the store are not found again. The
+            // grace still covers whatever is dropped here.
+            if abandoned.len() >= SLOT_COUNT {
+                abandoned.clear();
+            }
+            abandoned.insert(self.token);
         }
     }
 }

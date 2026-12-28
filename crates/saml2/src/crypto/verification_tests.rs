@@ -7,8 +7,8 @@ use aws_lc_rs::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use crate::{
-    DigestAlgorithm, SamlError, SignatureAlgorithm, UnverifiedPublicKeyDer, compute_digest,
-    crypto::verify_signature,
+    CertificateDer, DigestAlgorithm, SamlError, SignatureAlgorithm, UnverifiedPublicKeyDer,
+    compute_digest, crypto::verify_signature,
 };
 
 // This is a generated test certificate. It is public test material and is used
@@ -202,6 +202,10 @@ fn given_malformed_or_ambiguous_certificate_encoding_when_parsing_then_reject() 
         &certificate_pem().replace("CERTIFICATE", "PRIVATE KEY"),
     ] {
         assert_eq!(
+            CertificateDer::parse(input),
+            Err(SamlError::InvalidCertificate)
+        );
+        assert_eq!(
             UnverifiedPublicKeyDer::try_from(input),
             Err(SamlError::InvalidCertificate)
         );
@@ -212,7 +216,92 @@ fn given_malformed_or_ambiguous_certificate_encoding_when_parsing_then_reject() 
 fn given_oversized_certificate_input_when_parsing_then_reject_before_decode() {
     let input = "A".repeat(128 * 1024 + 1);
     assert_eq!(
+        CertificateDer::parse(&input),
+        Err(SamlError::InvalidCertificate)
+    );
+    assert_eq!(
         UnverifiedPublicKeyDer::try_from(&input),
         Err(SamlError::InvalidCertificate)
     );
+}
+
+#[test]
+fn given_equivalent_certificate_encodings_when_parsed_then_fingerprint_and_validity_match() {
+    let certificate = CertificateDer::parse(TEST_CERTIFICATE_DER_B64).expect("certificate");
+    for input in [
+        certificate_pem(),
+        format!(" \n{TEST_CERTIFICATE_DER_B64}\n "),
+        TEST_CERTIFICATE_DER_B64.trim_end_matches('=').to_owned(),
+    ] {
+        let parsed = CertificateDer::parse(&input).expect("equivalent encoding");
+        assert_eq!(
+            parsed.fingerprint_sha256(),
+            certificate.fingerprint_sha256()
+        );
+        assert_eq!(parsed.validity(), certificate.validity());
+        assert_eq!(parsed.as_bytes(), certificate.as_bytes());
+        assert_eq!(format!("{parsed:?}"), "CertificateDer([redacted])");
+    }
+    let (not_before, not_after) = certificate.validity().expect("valid instants");
+    assert_eq!(
+        not_before,
+        "2026-02-07T20:56:14Z"
+            .parse::<jiff::Timestamp>()
+            .expect("instant")
+    );
+    assert_eq!(
+        not_after,
+        "2036-02-05T20:56:14Z"
+            .parse::<jiff::Timestamp>()
+            .expect("instant")
+    );
+}
+
+#[test]
+fn given_nonincreasing_validity_when_reading_instants_then_reject_without_changing_structure_policy()
+ {
+    let mut der = STANDARD
+        .decode(TEST_CERTIFICATE_DER_B64)
+        .expect("fixture DER");
+    let not_after = b"360205205614Z";
+    let position = der
+        .windows(not_after.len())
+        .position(|value| value == not_after)
+        .expect("fixture notAfter");
+    der[position..position + not_after.len()].copy_from_slice(b"260207205614Z");
+    let encoded = STANDARD.encode(der);
+    let certificate = CertificateDer::parse(&encoded).expect("structurally valid DER");
+    assert_eq!(certificate.validity(), Err(SamlError::InvalidCertificate));
+    assert!(UnverifiedPublicKeyDer::try_from(encoded.as_str()).is_ok());
+}
+
+/// D-49: one such certificate made the whole metadata document unusable.
+#[test]
+fn given_certificate_without_expiration_date_when_reading_instants_then_it_ends_at_the_last_instant()
+ {
+    let mut der = STANDARD
+        .decode(TEST_CERTIFICATE_DER_B64)
+        .expect("fixture DER");
+    let not_after = b"\x17\x0d360205205614Z";
+    let position = der
+        .windows(not_after.len())
+        .position(|value| value == not_after)
+        .expect("fixture notAfter");
+    // A GeneralizedTime is two bytes longer: the validity, the signed part
+    // and the certificate grow by as much.
+    let validity = position - 15 - 2;
+    assert_eq!(der[validity..validity + 2], [0x30, 0x1e]);
+    for length in [3, 7, validity + 1] {
+        der[length] += 2;
+    }
+    der.splice(
+        position..position + not_after.len(),
+        *b"\x18\x0f99991231235959Z",
+    );
+
+    let certificate = CertificateDer::parse(&STANDARD.encode(der)).expect("certificate");
+
+    let (not_before, not_after) = certificate.validity().expect("valid instants");
+    assert!(not_before < not_after);
+    assert_eq!(not_after.as_second(), jiff::Timestamp::MAX.as_second());
 }

@@ -3618,6 +3618,7 @@ fn fixture_record(input: FixtureRecordInput) -> Result<JobRecordV1> {
         retention_deadline: Timestamp::from_millis(12_000),
         deduplication: None,
         revision,
+        restarts: 0,
     })
 }
 

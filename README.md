@@ -85,9 +85,12 @@ most 168 hours.
 
 ## Verification
 
+Run `just ci-check` to audit the workspace and QuickJS dependencies, reproduce the bundled
+WebAssembly module and run unit tests. Set `WASI_SDK` as described in the
+[JavaScript build instructions](crates/javascript/README.md).
+
 Run `cargo test --workspace --all-features` for the complete local Cargo suite, including
-the Cucumber harnesses. In the full development checkout, `just pre-push` also checks formatting,
-Clippy, Wasm targets, and QuickJS reproducibility. Live AWS tests require separate configuration.
+the Cucumber harnesses. Live AWS tests require separate configuration.
 
 For the background-job crates, run the package unit/doc tests and the reusable conformance suite
 against each consumer adapter. The core and conformance crates are runtime-neutral and have a WASM

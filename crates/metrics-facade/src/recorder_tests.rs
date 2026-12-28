@@ -449,3 +449,85 @@ fn given_poisoned_registered_key_registry_then_new_metric_keys_still_register() 
     reset_registered_metric_keys();
     assert_eq!(registered_metric_key_count(), 0);
 }
+
+#[cfg(feature = "request-cost")]
+#[tokio::test]
+async fn given_warm_storage_counters_when_recording_an_item_then_labels_allocate_nothing() {
+    let snapshot = crate::begin_request_cost_collection(None, || async {
+        {
+            let _guard = METRICS_FACADE_TEST_LOCK.lock().unwrap();
+            let record = || {
+                let labels = [
+                    MetricLabel::new("ddb_op", "read_sequence"),
+                    MetricLabel::new("item_kind", "get"),
+                    MetricLabel::new("direction", "read"),
+                ];
+                MetricsCrateFacade.increment_counter(
+                    CounterMetric::StorageBilledItemOpsTotalMetric,
+                    &labels,
+                    1,
+                );
+                MetricsCrateFacade.increment_counter(
+                    CounterMetric::StorageLogicalItemBytesTotalMetric,
+                    &labels,
+                    432,
+                );
+            };
+            record();
+            let guard = alloc_counter::AllocationGuard::start(
+                module_path!(),
+                "record_item_cost",
+                file!(),
+                line!(),
+                None,
+            );
+            record();
+            assert_eq!(guard.finish().allocation_count, 0);
+        }
+        crate::finish_request_cost_collection(None, 0.0, None).await
+    })
+    .await;
+
+    assert_eq!(snapshot.db_read_ops, 2);
+    assert_eq!(snapshot.db_read_bytes, 864);
+    let [entry] = snapshot.storage_breakdown.entries.as_slice() else {
+        panic!("expected one storage breakdown");
+    };
+    assert_eq!(entry.ddb_op, "read_sequence");
+    assert_eq!(entry.item_kind, "get");
+    assert_eq!(entry.ops, 2);
+    assert_eq!(entry.bytes, 864);
+}
+
+#[test]
+fn given_a_long_owned_label_when_reusing_handles_then_lookups_borrow_the_buffer() {
+    let _guard = METRICS_FACADE_TEST_LOCK.lock().unwrap();
+    let value = "a".repeat(MAX_METRIC_LABEL_VALUE_BYTES);
+    let buffer = value.as_ptr();
+    let labels = [MetricLabel::new("operation", value)];
+    assert_eq!(labels[0].value().as_ptr(), buffer);
+
+    let record = || {
+        MetricsCrateFacade.increment_counter(
+            CounterMetric::StorageOperationTotalMetric,
+            &labels,
+            1,
+        );
+        MetricsCrateFacade.set_gauge(GaugeMetric::StorageDdbCacheHitRatioMetric, &labels, 1.0);
+        MetricsCrateFacade.record_histogram(
+            HistogramMetric::StorageOperationLatencyMsMetric,
+            &labels,
+            1.0,
+        );
+    };
+    record();
+    let guard = alloc_counter::AllocationGuard::start(
+        module_path!(),
+        "reuse_handles",
+        file!(),
+        line!(),
+        None,
+    );
+    record();
+    assert_eq!(guard.finish().allocation_count, 0);
+}

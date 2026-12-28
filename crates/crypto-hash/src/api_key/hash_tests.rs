@@ -71,3 +71,20 @@ fn given_hmac_key_when_deriving_public_id_then_output_is_stable_and_bounded() {
     assert_eq!(first.len(), 12);
     assert!(try_derive_api_key_public_id(b"secret", b"tenant-key", 0).is_err());
 }
+
+#[test]
+fn public_id_prefixes_match_rfc4648_at_all_supported_lengths() {
+    let tag = crate::hmac_sha256(b"tenant-key", b"secret");
+    let reference = data_encoding::BASE32_NOPAD.encode(&tag);
+    assert_eq!(
+        super::api_key_public_id_base32(b"secret", b"tenant-key").as_slice(),
+        reference.as_bytes()
+    );
+    for len in 1..=reference.len() {
+        assert_eq!(
+            try_derive_api_key_public_id(b"secret", b"tenant-key", len).expect("prefix"),
+            reference[..len].to_ascii_lowercase()
+        );
+    }
+    assert!(try_derive_api_key_public_id(b"secret", b"tenant-key", 53).is_err());
+}

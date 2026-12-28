@@ -19,10 +19,14 @@ use crate::{
     budget::{DriveReport, DriveRequest, DriveStopReason, OperationBudget},
     drive::{
         candidate::{Candidate, CandidateResult, process_candidate},
+        claim_deadline_reached,
+        constants::FAILED_JOB_PAUSE,
         discovery::{Discovery, discover},
+        healing::heal_controllers,
+        host::HostShare,
     },
     engine::JobSystem,
-    error::JobResult,
+    error::{JobResult, JobSystemError},
     fairness::FairPermit,
     ids::JobId,
     store::JobStore,
@@ -31,15 +35,15 @@ use crate::{
 
 pub(in crate::drive::scheduler) struct InFlightCandidate<'a, S: JobStore> {
     pub(in crate::drive::scheduler) order: usize,
-    pub(in crate::drive::scheduler) payload_bytes: usize,
     pub(in crate::drive::scheduler) permit: FairPermit,
+    /// Counts the candidate against the host until it settles.
+    pub(in crate::drive::scheduler) _share: HostShare<'a>,
     pub(in crate::drive::scheduler) future:
         Pin<Box<dyn Future<Output = JobResult<CandidateResult, S::Error>> + Send + 'a>>,
 }
 
 pub(in crate::drive::scheduler) struct CompletedCandidate<E> {
     pub(in crate::drive::scheduler) order: usize,
-    pub(in crate::drive::scheduler) payload_bytes: usize,
     pub(in crate::drive::scheduler) result: JobResult<CandidateResult, E>,
 }
 
@@ -55,18 +59,20 @@ where
 {
     let clock = DriveClock::new(clock, now);
     let mut monotonic_now = || clock.now();
+    let host = system.host.load();
+    if host.candidates >= u32::from(request.max_concurrency().get()) {
+        return finish_full_host(system, &request).await;
+    }
+    // Candidates of an earlier drive still hold their part of the budget.
     let mut operation_budget = OperationBudget::new(
-        request.max_store_operations().get(),
+        request
+            .max_store_operations()
+            .get()
+            .saturating_sub(host.store_operations),
         system.clone_observer(),
     );
-    let recovery = system
-        .recover_pending_commits(&mut operation_budget, || {
-            system.is_shutdown() || request.finish_by().is_at_or_before(clock.now())
-        })
-        .await?;
-    if recovery.pending {
-        return system.finish_recovery_limited_drive(&request, &clock).await;
-    }
+    heal_controllers(system, now, clock.now(), &mut operation_budget).await;
+    let recovery_wake = recover_commits(system, &request, &clock, &mut operation_budget).await?;
     let maintenance_wake = system
         .retire_expired_deduplication(now, &mut operation_budget, || {
             system.is_shutdown() || request.finish_by().is_at_or_before(clock.now())
@@ -86,32 +92,54 @@ where
             request,
             discovery,
             operation_budget,
-            maintenance_wake,
+            maintenance_wake: maintenance_wake.earliest(recovery_wake),
         },
         clock,
     )
     .await
 }
 
-impl<S: JobStore> JobSystem<S> {
-    async fn finish_recovery_limited_drive<C: Fn() -> MonotonicDeadline>(
-        &self,
-        request: &DriveRequest,
-        clock: &DriveClock<C>,
-    ) -> JobResult<DriveReport, S::Error> {
-        let mut report = completion::empty_report(request.max_completion_details());
-        report.stop_reason = if request.finish_by().is_at_or_before(clock.now()) {
-            DriveStopReason::Deadline
-        } else {
-            DriveStopReason::Capacity
-        };
-        let wake = if self.is_shutdown() {
-            WakeHint::None
-        } else {
-            WakeHint::Now
-        };
-        finish_report(self, request, report, wake).await
+/// Settles accepted writes of lost producers with at most half of the drive's
+/// store budget, so that a broken or crowded journal leaves room for jobs.
+async fn recover_commits<S, C>(
+    system: &JobSystem<S>,
+    request: &DriveRequest,
+    clock: &DriveClock<C>,
+    operation_budget: &mut OperationBudget,
+) -> JobResult<WakeHint, S::Error>
+where
+    S: JobStore,
+    C: Fn() -> MonotonicDeadline + Send + Sync,
+{
+    let mut share = operation_budget.split_recovery_share();
+    let granted = share.remaining;
+    let recovery = system
+        .recover_pending_commits(&mut share, clock.now(), || {
+            system.is_shutdown() || claim_deadline_reached(request, clock.now())
+        })
+        .await?;
+    operation_budget.remaining -= granted - share.remaining;
+    if recovery.pending {
+        return Ok(WakeHint::Now);
     }
+    let Some(delay) = recovery.takeover_after else {
+        return Ok(WakeHint::None);
+    };
+    Ok(WakeHint::At(clock.wall_now()?.checked_add(delay)?))
+}
+
+/// The drives that run already use every place of this host. The caller asks
+/// again after its safety delay; no store call is made.
+async fn finish_full_host<S: JobStore>(
+    system: &JobSystem<S>,
+    request: &DriveRequest,
+) -> JobResult<DriveReport, S::Error> {
+    system.observe(crate::observer::JobEvent::CapacityLimited {
+        resource: crate::observer::CapacityResource::Concurrency,
+    });
+    let mut report = completion::empty_report(request.max_completion_details());
+    report.stop_reason = DriveStopReason::Capacity;
+    finish_report(system, request, report, WakeHint::None).await
 }
 
 struct DiscoveredDrive {
@@ -217,7 +245,6 @@ where
     report: DriveReport,
     completion: CompletionBookkeeping<S::Error>,
     active: Vec<InFlightCandidate<'system, S>>,
-    active_payload_bytes: usize,
     shutdown: ShutdownController,
     maintenance_wake: WakeHint,
 }
@@ -264,7 +291,6 @@ where
             report,
             completion: CompletionBookkeeping::new(stop_starting),
             active: Vec::with_capacity(active_capacity),
-            active_payload_bytes: 0,
             shutdown: ShutdownController::new(),
             maintenance_wake,
         }
@@ -295,14 +321,32 @@ where
                 self.report.stop_reason = DriveStopReason::Shutdown;
                 self.completion.stop_starting = true;
             }
-            self.completion.settle(
-                &mut self.owner,
-                &mut self.active_payload_bytes,
-                completed,
-                permit,
-            )?;
+            if let Err(error) = &completed.result {
+                self.set_aside(permit.job_id(), error)?;
+            }
+            self.completion.settle(&mut self.owner, completed, permit)?;
         }
         error.map_or(Ok(()), Err)
+    }
+
+    /// One job that fails in the engine or the store costs only its own place:
+    /// the error is reported and this host leaves the job alone for a while.
+    fn set_aside(
+        &self,
+        job_id: JobId,
+        error: &JobSystemError<S::Error>,
+    ) -> JobResult<(), S::Error> {
+        self.system
+            .observe_error(crate::observer::SafeJobErrorEvent {
+                kind: error.safe_kind(),
+                queue: None,
+                effect_mode: None,
+            });
+        let now = self.clock.wall_now()?;
+        self.system
+            .host
+            .defer(job_id, now, now.checked_add(FAILED_JOB_PAUSE)?);
+        Ok(())
     }
 
     async fn advance_candidates(&mut self) -> JobResult<bool, S::Error> {
@@ -341,6 +385,13 @@ where
             if self.should_stop_starting() {
                 break;
             }
+            let host = self.system.host.load();
+            if host.candidates >= u32::from(self.request.max_concurrency().get()) {
+                // Without a candidate of its own this drive has nothing to
+                // wait for: another drive holds every place.
+                selection_idle = self.active.is_empty();
+                break;
+            }
             let start = {
                 let mut starter = CandidateStarter {
                     system: self.system,
@@ -350,8 +401,7 @@ where
                     candidates: &mut self.candidates,
                     eligible_ids: &self.eligible_ids,
                     operation_budget: &mut self.operation_budget,
-                    active_payload_bytes: self.active_payload_bytes,
-                    has_active: !self.active.is_empty(),
+                    active_payload_bytes: host.payload_bytes,
                 };
                 starter.reserve_next().await?
             };
@@ -388,6 +438,11 @@ where
             self.shutdown.request(self.system);
             return true;
         }
+        if claim_deadline_reached(&self.request, self.clock.now()) {
+            self.report.stop_reason = DriveStopReason::Deadline;
+            self.completion.stop_starting = true;
+            return true;
+        }
         self.report
             .counts
             .claimed
@@ -400,9 +455,6 @@ where
         self.candidates.remove(&job_id);
         self.eligible_ids.remove(&job_id);
         let order = self.completion.reserve_claim();
-        self.active_payload_bytes = self
-            .active_payload_bytes
-            .saturating_add(reservation.payload_bytes);
         let request = self.request.clone();
         let system = self.system;
         let clock = self.clock.clone();
@@ -411,8 +463,11 @@ where
         });
         self.active.push(InFlightCandidate {
             order,
-            payload_bytes: reservation.payload_bytes,
             permit: reservation.permit,
+            _share: self
+                .system
+                .host
+                .hold(reservation.payload_bytes, reservation.store_operations),
             future,
         });
     }

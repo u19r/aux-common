@@ -1,28 +1,30 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+#[cfg(feature = "openapi")]
 use utoipa::{
     PartialSchema, ToSchema,
     openapi::schema::{ObjectBuilder, Type},
 };
 
 /// Evaluation subject, the entity requesting access.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[schema(example = json!({
-    "type": "user",
-    "id": "user_123",
-    "properties": { "org_id": "org_123" }
-}))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(example = json!({
+        "type": "user",
+        "id": "user_123",
+        "properties": { "org_id": "org_123" }
+    })))]
 pub struct Subject {
     /// Entity type (e.g., "user", "service", "api_key")
     #[serde(rename = "type")]
     pub subject_type: SubjectType,
 
     /// Unique identifier scoped to type
-    #[schema(min_length = 1, max_length = 58)]
+    #[cfg_attr(feature = "openapi", schema(min_length = 1, max_length = 58))]
     pub id: String,
 
     /// Additional attributes for policy evaluation
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = serde_json::Value, max_length = 10_000, nullable = true)]
+    #[cfg_attr(feature = "openapi", schema(value_type = serde_json::Value, max_length = 10_000, nullable = true))]
     pub properties: Option<serde_json::Value>,
 }
 
@@ -108,12 +110,14 @@ pub enum SubjectType {
 // as a string instead of letting utoipa turn the Rust variants into a closed
 // uppercase enum (the serde implementation intentionally emits lowercase
 // values for the built-in variants and preserves arbitrary custom values).
+#[cfg(feature = "openapi")]
 impl PartialSchema for SubjectType {
     fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
         ObjectBuilder::new().schema_type(Type::String).into()
     }
 }
 
+#[cfg(feature = "openapi")]
 impl ToSchema for SubjectType {}
 
 impl SubjectType {

@@ -357,6 +357,14 @@ impl TryFrom<&str> for JobKind {
     type Error = IdentifierError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl std::str::FromStr for JobKind {
+    type Err = IdentifierError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::try_new(value)
     }
 }
@@ -399,6 +407,14 @@ impl TryFrom<&str> for QueueName {
     type Error = IdentifierError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl std::str::FromStr for QueueName {
+    type Err = IdentifierError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::try_new(value)
     }
 }

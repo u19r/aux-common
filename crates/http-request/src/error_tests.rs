@@ -1,4 +1,4 @@
-use std::{net::TcpListener, thread, time::Duration};
+use std::{net::TcpListener, time::Duration};
 
 use crate::{HttpRequestDispatchStatus, HttpRequestError, HttpRequestErrorKind};
 
@@ -6,13 +6,11 @@ use crate::{HttpRequestDispatchStatus, HttpRequestError, HttpRequestErrorKind};
 async fn given_a_tls_setup_timeout_when_classifying_it_then_request_is_not_dispatched() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS timeout listener");
     let address = listener.local_addr().expect("read TLS timeout address");
-    let server = thread::spawn(move || {
-        let (_stream, _) = listener.accept().expect("accept TLS timeout connection");
-        thread::sleep(Duration::from_millis(200));
-    });
+    // Keep the TCP connection queued so TLS cannot complete. Only the connect
+    // timeout should fire, even when the test runner is busy.
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(20))
-        .timeout(Duration::from_millis(100))
+        .no_proxy()
         .build()
         .expect("build timeout client");
 
@@ -30,7 +28,6 @@ async fn given_a_tls_setup_timeout_when_classifying_it_then_request_is_not_dispa
         error.dispatch_status(),
         HttpRequestDispatchStatus::NotDispatched
     );
-    server.join().expect("join TLS timeout server");
 }
 
 #[test]

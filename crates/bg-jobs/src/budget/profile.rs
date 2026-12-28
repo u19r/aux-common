@@ -166,7 +166,7 @@ impl DriveBudget {
             max_concurrency: 8,
             max_payload_bytes_in_flight: 1024 * 1024,
             max_completion_details: 32,
-            max_store_operations: 512,
+            max_store_operations: 2_048,
             stop_claiming_after: Duration::from_secs(4),
             finish_after: Duration::from_secs(5),
         })
@@ -180,7 +180,7 @@ impl DriveBudget {
             max_concurrency: 4,
             max_payload_bytes_in_flight: 64 * 1024,
             max_completion_details: 16,
-            max_store_operations: 512,
+            max_store_operations: 1_024,
             stop_claiming_after: Duration::from_secs(20),
             finish_after: Duration::from_secs(25),
         })
@@ -189,6 +189,34 @@ impl DriveBudget {
     /// Builds a request from the caller-owned monotonic clock value.
     pub fn request_at(&self, now: MonotonicDeadline) -> Result<DriveRequest, ValidationError> {
         self.0.request_at(now)
+    }
+
+    /// Lets a drive wait for a handler that starts at the end of its claim
+    /// window and uses its whole registered timeout.
+    #[must_use]
+    pub fn waiting_for_handlers(mut self, longest_timeout: Duration) -> Self {
+        let needed = self.0.stop_claiming_after.saturating_add(longest_timeout);
+        self.0.finish_after = self.0.finish_after.max(needed);
+        self
+    }
+
+    /// Returns how long a drive starts new claims. A loop may begin the next
+    /// drive beside it afterwards.
+    #[must_use]
+    pub const fn stop_claiming_after(&self) -> Duration {
+        self.0.stop_claiming_after
+    }
+
+    /// Returns how long a drive waits for the handlers that it started.
+    #[must_use]
+    pub const fn finish_after(&self) -> Duration {
+        self.0.finish_after
+    }
+
+    /// Returns how many handlers may run at the same time on the host.
+    #[must_use]
+    pub const fn max_concurrency(&self) -> NonZeroU16 {
+        self.0.max_concurrency
     }
 }
 

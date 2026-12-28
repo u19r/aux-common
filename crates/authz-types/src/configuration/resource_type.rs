@@ -1,15 +1,15 @@
 use serde::{Deserialize, Deserializer, Serialize};
-use utoipa::ToSchema;
 
 use crate::ValidationError;
 
 /// Validated resource type identifier (lowercase alphanumeric + underscore).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, ToSchema)]
-#[schema(
-    value_type = String,
-    pattern = "^[a-z0-9_]+$",
-    example = "repository"
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(
+        value_type = String,
+        pattern = "^[a-z0-9_]+$",
+        example = "repository"
+    ))]
 pub struct ResourceTypeId(String);
 
 impl ResourceTypeId {
@@ -55,44 +55,62 @@ impl<'de> Deserialize<'de> for ResourceTypeId {
 }
 
 /// Action definition within a resource type.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ActionDefinition {
     /// Action identifier within the resource type.
-    #[schema(example = "read", min_length = 1, max_length = 58)]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(example = "read", min_length = 1, max_length = 58)
+    )]
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Optional human-readable action description.
-    #[schema(
-        min_length = 1,
-        max_length = 250,
-        nullable = true,
-        example = "Allows reading repository contents"
+    #[cfg_attr(
+        feature = "openapi",
+        schema(
+            min_length = 1,
+            max_length = 250,
+            nullable = true,
+            example = "Allows reading repository contents"
+        )
     )]
     pub description: Option<String>,
 }
 
 /// A resource type defines a category of objects that can be protected.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ResourceType {
     /// Resource type identifier.
-    #[schema(example = "repository", min_length = 1, max_length = 58)]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(example = "repository", min_length = 1, max_length = 58)
+    )]
     pub id: String,
     /// Human-readable resource type name.
-    #[schema(example = "repository", min_length = 1, max_length = 58)]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(example = "repository", min_length = 1, max_length = 58)
+    )]
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Optional human-readable resource type description.
-    #[schema(
-        min_length = 1,
-        max_length = 250,
-        nullable = true,
-        example = "Source code repositories managed by the tenant"
+    #[cfg_attr(
+        feature = "openapi",
+        schema(
+            min_length = 1,
+            max_length = 250,
+            nullable = true,
+            example = "Source code repositories managed by the tenant"
+        )
     )]
     pub description: Option<String>,
-    #[schema(max_items = 256)] // Keep in sync with MAX_ACTIONS_PER_RESOURCE_TYPE.
+    #[cfg_attr(feature = "openapi", schema(max_items = 256))]
+    // Keep in sync with MAX_ACTIONS_PER_RESOURCE_TYPE.
     pub actions: Vec<ActionDefinition>,
     /// JSON Schema for context properties expected on this resource type
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = serde_json::Value, max_length = 10_000, nullable = true)]
+    #[cfg_attr(feature = "openapi", schema(value_type = serde_json::Value, max_length = 10_000, nullable = true))]
     pub context_schema: Option<serde_json::Value>,
 }

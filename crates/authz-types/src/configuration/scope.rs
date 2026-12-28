@@ -4,42 +4,45 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{self, Visitor},
 };
+#[cfg(feature = "openapi")]
 use utoipa::{
     PartialSchema, ToSchema,
     openapi::schema::{ObjectBuilder, Type},
 };
 
 use crate::ValidationError;
+#[cfg(feature = "openapi")]
+use crate::constants::SCOPE_DESCRIPTION;
 
-/// Scope for role permissions and role assignments.
+/// Where a role entry or a role assignment applies.
+///
+/// Every scope is decided from facts that the server holds about the subject
+/// and the resource. A condition that no server fact can decide, such as a
+/// resource owner, is not a scope: a rule with it would do nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Scope {
-    /// Access to all resources in the tenant
+    /// Every resource in the tenant.
     Tenant,
-    /// Access to resources in the user's organization
+    /// Resources of the subject's organizations.
     Org,
-    /// Access to resources in the user's groups
-    Group,
-    /// Access to resources the user owns
-    Own,
-    /// Access to resources explicitly shared with user
-    Shared,
-    /// Access to resources marked as public
+    /// Resources registered as public.
     Public,
-    /// Access when principal has relationship to org parent chain
-    OrgRelationship,
-    /// Access when principal has relationship to group parent chain
-    GroupRelationship,
-    /// Access to a specific resource type (resource id stored separately).
+    /// The resource that the role is granted on. In an assignment, the
+    /// resource ID is stored beside the scope.
     Resource { resource_type: Option<String> },
 }
 
+#[cfg(feature = "openapi")]
 impl PartialSchema for Scope {
     fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
-        ObjectBuilder::new().schema_type(Type::String).into()
+        ObjectBuilder::new()
+            .schema_type(Type::String)
+            .description(Some(SCOPE_DESCRIPTION))
+            .into()
     }
 }
 
+#[cfg(feature = "openapi")]
 impl ToSchema for Scope {}
 
 impl Scope {
@@ -47,12 +50,7 @@ impl Scope {
         match self {
             Self::Tenant => "tenant",
             Self::Org => "org",
-            Self::Group => "group",
-            Self::Own => "own",
-            Self::Shared => "shared",
             Self::Public => "public",
-            Self::OrgRelationship => "org_relationship",
-            Self::GroupRelationship => "group_relationship",
             Self::Resource { .. } => "resource",
         }
     }
@@ -84,8 +82,7 @@ impl FromStr for Scope {
     type Err = ValidationError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let trimmed = raw.trim();
-        let normalized = trimmed.to_ascii_lowercase();
+        let normalized = raw.trim().to_ascii_lowercase();
         if let Some(resource_type) = normalized.strip_prefix("resource:") {
             if resource_type.is_empty() {
                 return Err(ValidationError::InvalidFormat {
@@ -101,18 +98,13 @@ impl FromStr for Scope {
         match normalized.as_str() {
             "tenant" => Ok(Self::Tenant),
             "org" => Ok(Self::Org),
-            "group" => Ok(Self::Group),
-            "own" => Ok(Self::Own),
-            "shared" => Ok(Self::Shared),
             "public" => Ok(Self::Public),
-            "org_relationship" => Ok(Self::OrgRelationship),
-            "group_relationship" => Ok(Self::GroupRelationship),
             "resource" => Ok(Self::Resource {
                 resource_type: None,
             }),
             _ => Err(ValidationError::InvalidFormat {
                 field: "scope",
-                message: format!("unknown scope '{trimmed}'"),
+                message: "must be tenant, org, public, resource or resource:<type>".to_string(),
             }),
         }
     }

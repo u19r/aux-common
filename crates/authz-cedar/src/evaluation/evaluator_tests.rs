@@ -1,15 +1,18 @@
-use std::{collections::HashMap, str::FromStr};
+use std::{collections::HashMap, hint::black_box, str::FromStr, time::Instant};
 
+use alloc_counter::AllocationGuard;
 use authz_types::{
-    AcrLevel, Action, BatchEvaluationRequest, ConfigurationModel, Context, PermissionActionRef,
-    PermissionId, Resource, Scope, StepUpRule, Subject,
+    AcrLevel, Action, BatchEvaluationRequest, ConfigurationModel, Context, EvaluationRequest,
+    PermissionActionRef, PermissionId, Resource, Scope, StepUpRule, Subject,
 };
-use serde_json::{Map, Value};
+use cedar_policy::PolicySet;
+use serde_json::{Map, Value, json};
 
 use crate::{
     BundleManifest, CedarEntityRef, CedarInternalContext, CedarResourceScope, CedarUidRegistry,
-    CompiledBundle, EntityParentRef, PolicySlice, SchemaSlice, SliceMeta, compile_policy_bundle,
-    evaluate as evaluate_untrusted, evaluate_batch,
+    CompiledBundle, EntityParentRef, PolicySlice, SchemaSlice, SliceMeta,
+    bundle::{document_action, document_model, document_permission, role},
+    compile_policy_bundle, evaluate as evaluate_untrusted, evaluate_batch,
     evaluate_batch_frame_action_with_policy_sets_error_diagnostics,
     evaluate_batch_owned_with_policy_sets, evaluate_batch_with_policy_sets,
     evaluate_owned_with_policy_sets, evaluate_owned_with_trusted_parents_and_policy_sets,
@@ -19,6 +22,78 @@ use crate::{
     prepare_evaluation_owned_with_trusted_parents_and_internal_context, prepare_request_uids,
     validate_bundle_for_config, validate_bundle_integrity,
 };
+
+#[test]
+fn given_resource_is_principal_parent_when_evaluating_then_its_ancestors_are_preserved() {
+    let request = EvaluationRequest {
+        subject: Subject::user("user"),
+        resource: Resource::new("repository", "repo"),
+        action: Action::new("read"),
+        context: None,
+        jwt_context: None,
+        session_context: None,
+        token_context: None,
+    };
+    let repository = EntityParentRef {
+        parent_type: "repository".into(),
+        parent_id: "repo".into(),
+    };
+    let organization = EntityParentRef {
+        parent_type: "org".into(),
+        parent_id: "team".into(),
+    };
+    let prepared = prepare_evaluation_owned_with_trusted_parents(
+        request,
+        &[repository],
+        &[organization],
+    )
+    .unwrap();
+    let policies = PolicySet::from_str(
+        r#"permit(principal, action, resource) when { principal in resource && resource in Authz::Org::"team" };"#,
+    )
+    .unwrap();
+    let sets = crate::ParsedPolicySets {
+        by_resource_type: HashMap::from([("repository".into(), policies.into())]),
+    };
+    assert!(
+        evaluate_prepared_with_policy_sets(&sets, prepared)
+            .unwrap()
+            .decision
+    );
+}
+
+#[test]
+fn given_multiword_resource_when_preparing_parts_separately_then_parent_matches() {
+    let request = EvaluationRequest {
+        subject: Subject::user("user"),
+        resource: Resource::new("audit_log", "entry"),
+        action: Action::new("read"),
+        context: None,
+        jwt_context: None,
+        session_context: None,
+        token_context: None,
+    };
+    let uids = prepare_request_uids(&request).unwrap();
+    let parent = EntityParentRef {
+        parent_type: "folder".into(),
+        parent_id: "parent".into(),
+    };
+    let entities =
+        crate::prepare_entities_and_context_owned_with_trusted_parents(request, &[], &[parent])
+            .unwrap();
+    let prepared = crate::prepare_request_from_parts(uids, entities).unwrap();
+    let policies =
+        PolicySet::from_str(r#"permit(principal, action, resource in Authz::Folder::"parent");"#)
+            .unwrap();
+    let sets = crate::ParsedPolicySets {
+        by_resource_type: HashMap::from([("audit_log".into(), policies.into())]),
+    };
+    assert!(
+        evaluate_prepared_with_policy_sets(&sets, prepared)
+            .unwrap()
+            .decision
+    );
+}
 
 #[test]
 fn typed_uid_construction_round_trips_all_validated_identifier_shapes() {
@@ -49,12 +124,6 @@ fn typed_uid_construction_round_trips_all_validated_identifier_shapes() {
     }
 }
 
-use std::{hint::black_box, time::Instant};
-
-use alloc_counter::AllocationGuard;
-use authz_types::EvaluationRequest;
-use cedar_policy::PolicySet;
-
 const ITERATIONS: usize = 512;
 const MAX_ALLOCATIONS_PER_RUN: u64 = 1_050_000;
 const MAX_ALLOCATED_BYTES_PER_RUN: u64 = 320_000_000;
@@ -72,7 +141,9 @@ fn default_typed_internal_context() -> CedarInternalContext {
         token_org_id_present: false,
         token_org_id: String::new(),
         token_owner_org_ids: Vec::new(),
-        allowed_actions: Vec::new(),
+        token_is_full_access: false,
+        token_permission_ids: Vec::new(),
+        token_allows_public_read: false,
         session_present: false,
         session_acr: 0,
         session_amr: Vec::new(),
@@ -86,7 +157,6 @@ fn default_typed_internal_context() -> CedarInternalContext {
 
 fn allocation_fixture() -> (crate::ParsedPolicySets, EvaluationRequest) {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -222,13 +292,13 @@ fn evaluate_with_policy_sets_direct_path_budget_tests() {
         let test_executable = std::env::current_exe().expect("current test executable");
         let output = std::process::Command::new(test_executable)
             .arg("--exact")
-            .arg("evaluator_alloc_tests::evaluate_with_policy_sets_direct_path_budget_tests")
+            .arg("evaluation::evaluator_tests::evaluate_with_policy_sets_direct_path_budget_tests")
             .arg("--test-threads=1")
             .env(ISOLATED_ALLOC_GUARD_ENV, "1")
             .output()
             .expect("run isolated allocation guard");
         assert!(
-            output.status.success(),
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "isolated allocation guard failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -452,7 +522,9 @@ fn default_internal_context() -> Value {
         "token_org_id_present": false,
         "token_org_id": "",
         "token_owner_org_ids": [],
-        "allowed_actions": [],
+        "token_is_full_access": false,
+        "token_permission_ids": [],
+        "token_allows_public_read": false,
         "resource_scopes": [],
         "session_present": false,
         "session_acr": 0,
@@ -563,7 +635,9 @@ fn typed_internal_context_from_test_context(
         token_org_id_present: bool_field("token_org_id_present"),
         token_org_id: string_field("token_org_id"),
         token_owner_org_ids: string_list("token_owner_org_ids"),
-        allowed_actions: string_list("allowed_actions"),
+        token_is_full_access: bool_field("token_is_full_access"),
+        token_permission_ids: string_list("token_permission_ids"),
+        token_allows_public_read: bool_field("token_allows_public_read"),
         session_present: bool_field("session_present"),
         session_acr: integer_field("session_acr"),
         session_amr: string_list("session_amr"),
@@ -595,7 +669,6 @@ fn permission_actions(resource_type: &str, action_names: &[String]) -> Vec<Permi
 
 fn config_with_scope(scope: Scope) -> authz_types::ValidatedConfigurationModel {
     ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -638,7 +711,6 @@ fn config_with_scope(scope: Scope) -> authz_types::ValidatedConfigurationModel {
 
 fn config_with_reader_writer_roles() -> authz_types::ValidatedConfigurationModel {
     ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -709,9 +781,8 @@ fn config_with_reader_writer_roles() -> authz_types::ValidatedConfigurationModel
 }
 
 #[test]
-fn evaluator_denies_until_implemented() {
+fn evaluator_allows_public_read_without_a_role() {
     let config = authz_types::ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -758,7 +829,6 @@ fn given_mutated_public_read_request_when_evaluating_then_decision_oracle_holds(
     // production path, enriched requests fail before evaluation and bare
     // requests deny by default, so nothing here may ever allow.
     let config = authz_types::ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -910,7 +980,6 @@ fn untrusted_evaluation_cannot_satisfy_step_up_with_reserved_context() {
         },
     );
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -977,15 +1046,7 @@ fn evaluate_with_policy_sets_rejects_null_context_values() {
         token_context: None,
     };
 
-    let borrowed_error = prepare_evaluation_owned_with_trusted_parents_and_internal_context(
-        request.clone(),
-        &[],
-        &[],
-        typed_internal_context_from_test_context(&request),
-    )
-    .err()
-    .expect("null context should fail");
-    let owned_error = prepare_evaluation_owned_with_trusted_parents_and_internal_context(
+    let error = prepare_evaluation_owned_with_trusted_parents_and_internal_context(
         request.clone(),
         &[],
         &[],
@@ -994,16 +1055,8 @@ fn evaluate_with_policy_sets_rejects_null_context_values() {
     .err()
     .expect("null context should fail");
     assert!(
-        borrowed_error
-            .to_string()
-            .contains("null values are not supported"),
-        "unexpected borrowed error: {borrowed_error}",
-    );
-    assert!(
-        owned_error
-            .to_string()
-            .contains("null values are not supported"),
-        "unexpected owned error: {owned_error}",
+        error.to_string().contains("null values are not supported"),
+        "{error}"
     );
 }
 
@@ -1064,7 +1117,6 @@ fn batch_evaluator_denies_all() {
     };
 
     let config = authz_types::ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -1104,7 +1156,6 @@ fn batch_evaluator_denies_all() {
 #[test]
 fn evaluate_with_policy_sets_rejects_when_policy_slice_is_missing() {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -1138,7 +1189,6 @@ fn evaluate_with_policy_sets_rejects_when_policy_slice_is_missing() {
 #[test]
 fn evaluate_with_preparsed_policy_sets_matches_standard_evaluate() {
     let config = authz_types::ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -1182,7 +1232,6 @@ fn evaluate_with_preparsed_policy_sets_matches_standard_evaluate() {
 #[test]
 fn evaluate_batch_with_preparsed_policy_sets_matches_standard_batch() {
     let config = authz_types::ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -1245,7 +1294,6 @@ fn evaluate_batch_with_preparsed_policy_sets_matches_standard_batch() {
 fn evaluator_allows_role_membership_parent() {
     // Config: editor role permissions read+write on document (tenant scope)
     let config = authz_types::ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -1316,7 +1364,6 @@ fn given_mutated_role_membership_when_evaluating_trusted_path_then_role_oracle_h
     // deterministic twin of the `cedar_role_decision` fuzz oracle: only
     // editor membership on document read/write may allow.
     let config = authz_types::ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -1380,7 +1427,9 @@ fn given_mutated_role_membership_when_evaluating_trusted_path_then_role_oracle_h
         token_org_id_present: false,
         token_org_id: String::new(),
         token_owner_org_ids: Vec::new(),
-        allowed_actions: Vec::new(),
+        token_is_full_access: false,
+        token_permission_ids: Vec::new(),
+        token_allows_public_read: false,
         session_present: false,
         session_acr: 0,
         session_amr: Vec::new(),
@@ -1561,7 +1610,6 @@ fn untrusted_context_cannot_inject_role_membership_parent() {
 #[test]
 fn evaluator_denies_when_token_filter_excludes_resource() {
     let config = authz_types::ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -1608,7 +1656,7 @@ fn evaluator_denies_when_token_filter_excludes_resource() {
         "token_resource_filter": [
             { "__entity": { "type": "Authz::Document", "id": "doc-allowed" } }
         ],
-        "allowed_actions": ["document:read"]
+        "token_permission_ids": ["document:reader"]
     }));
     let req = authz_types::EvaluationRequest {
         subject: Subject::user("u1"),
@@ -1642,7 +1690,6 @@ fn evaluator_denies_when_step_up_missing_session() {
         },
     );
     let config = authz_types::ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -1711,7 +1758,6 @@ fn evaluator_denies_when_step_up_missing_session() {
 #[test]
 fn evaluator_denies_public_read_without_token_permission() {
     let config = authz_types::ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -1736,7 +1782,7 @@ fn evaluator_denies_public_read_without_token_permission() {
     let internal = internal_context_with(serde_json::json!({
         "token_present": true,
         "token_valid": true,
-        "allowed_actions": []
+        "token_allows_public_read": false
     }));
     let req = authz_types::EvaluationRequest {
         subject: Subject::user("u1"),
@@ -1758,7 +1804,8 @@ fn evaluator_allows_org_scope_when_org_matches() {
     let config = config_with_scope(Scope::Org);
     let bundle = compile_policy_bundle(&config, 1).expect("bundle");
     let req = authz_types::EvaluationRequest {
-        subject: Subject::user("u1").with_properties(serde_json::json!({"org_id": "org1"})),
+        subject: Subject::user("u1")
+            .with_properties(serde_json::json!({"org_ids": ["org0", "org1"]})),
         resource: Resource::new("document", "doc1")
             .with_properties(serde_json::json!({"org_id": "org1"})),
         action: Action::new("read"),
@@ -1782,7 +1829,8 @@ fn evaluator_denies_org_scope_when_org_mismatched() {
     let config = config_with_scope(Scope::Org);
     let bundle = compile_policy_bundle(&config, 1).expect("bundle");
     let req = authz_types::EvaluationRequest {
-        subject: Subject::user("u1").with_properties(serde_json::json!({"org_id": "org1"})),
+        subject: Subject::user("u1")
+            .with_properties(serde_json::json!({"org_ids": ["org0", "org1"]})),
         resource: Resource::new("document", "doc1")
             .with_properties(serde_json::json!({"org_id": "org2"})),
         action: Action::new("read"),
@@ -1802,79 +1850,64 @@ fn evaluator_denies_org_scope_when_org_mismatched() {
 }
 
 #[test]
-fn evaluator_allows_group_scope_when_group_matches() {
-    let config = config_with_scope(Scope::Group);
-    let bundle = compile_policy_bundle(&config, 1).expect("bundle");
-    let req = authz_types::EvaluationRequest {
-        subject: Subject::user("u1").with_properties(serde_json::json!({"group_id": "g1"})),
-        resource: Resource::new("document", "doc1")
-            .with_properties(serde_json::json!({"group_id": "g1"})),
-        action: Action::new("read"),
-        context: Some(context_with_internal(
-            serde_json::json!({
-                "subject_parents": [ { "type": "role", "id": "reader" } ]
-            }),
-            default_internal_context(),
-        )),
-        jwt_context: None,
-        session_context: None,
-        token_context: None,
-    };
+fn given_a_scoped_deny_when_evaluating_then_it_refuses_in_its_scope_and_where_it_is_undecidable() {
+    // Given a member of org_1 who may read every document, and a second role
+    // that refuses `read` within one scope.
+    for (scope, properties, granted_here, allowed) in [
+        (Scope::Tenant, json!({"org_id": "org_2"}), false, false),
+        (Scope::Org, json!({"org_id": "org_1"}), false, false),
+        (Scope::Org, json!({"org_id": "org_2"}), false, true),
+        (Scope::Org, json!({"org_id": "org_2"}), true, false),
+        (Scope::Org, json!({}), false, false),
+        (Scope::Public, json!({"is_public": true}), false, false),
+        (Scope::Public, json!({"is_public": false}), false, true),
+        (Scope::Public, json!({}), false, false),
+        (Scope::resource("document"), json!({}), true, false),
+        (Scope::resource("document"), json!({}), false, true),
+    ] {
+        let mut restricted = role("restricted", &[]);
+        restricted.actions = vec![document_action("write", Scope::Tenant)];
+        restricted.not_actions = vec![document_action("read", scope.clone())];
+        let config = document_model(
+            &["read", "write"],
+            vec![document_permission("document:reader", &["read"], &[])],
+            vec![
+                role("reader", &[("document:reader", &[Scope::Tenant])]),
+                restricted,
+            ],
+        )
+        .into_validated()
+        .expect("valid config");
+        let bundle = compile_policy_bundle(&config, 1).expect("bundle");
+        let resource_scopes = if granted_here {
+            vec![resource_scope_record("restricted", "document", "doc1")]
+        } else {
+            Vec::new()
+        };
+        let request = EvaluationRequest {
+            subject: Subject::user("u1").with_properties(json!({"org_ids": ["org_1"]})),
+            resource: Resource::new("document", "doc1").with_properties(properties.clone()),
+            action: Action::new("read"),
+            context: Some(context_with_internal(
+                json!({"subject_parents": [
+                    {"type": "role", "id": "reader"},
+                    {"type": "role", "id": "restricted"}
+                ]}),
+                internal_context_with(json!({"resource_scopes": resource_scopes})),
+            )),
+            jwt_context: None,
+            session_context: None,
+            token_context: None,
+        };
 
-    let res = evaluate_with_test_trust(&bundle, &req).expect("evaluation");
-    assert!(res.decision, "group scope should allow when group matches");
-}
-
-#[test]
-fn evaluator_allows_own_scope_when_owner_matches() {
-    let config = config_with_scope(Scope::Own);
-    let bundle = compile_policy_bundle(&config, 1).expect("bundle");
-    let req = authz_types::EvaluationRequest {
-        subject: Subject::user("u1").with_properties(serde_json::json!({"id": "u1"})),
-        resource: Resource::new("document", "doc1")
-            .with_properties(serde_json::json!({"owner_id": "u1"})),
-        action: Action::new("read"),
-        context: Some(context_with_internal(
-            serde_json::json!({
-                "subject_parents": [ { "type": "role", "id": "reader" } ]
-            }),
-            default_internal_context(),
-        )),
-        jwt_context: None,
-        session_context: None,
-        token_context: None,
-    };
-
-    let res = evaluate_with_test_trust(&bundle, &req).expect("evaluation");
-    assert!(res.decision, "own scope should allow when owner matches");
-}
-
-#[test]
-fn evaluator_allows_shared_scope_when_user_is_shared() {
-    let config = config_with_scope(Scope::Shared);
-    let bundle = compile_policy_bundle(&config, 1).expect("bundle");
-    let req = authz_types::EvaluationRequest {
-        subject: Subject::user("u1").with_properties(serde_json::json!({"id": "u1"})),
-        resource: Resource::new("document", "doc1").with_properties(serde_json::json!({
-            "shared_with": ["u1"]
-        })),
-        action: Action::new("read"),
-        context: Some(context_with_internal(
-            serde_json::json!({
-                "subject_parents": [ { "type": "role", "id": "reader" } ]
-            }),
-            default_internal_context(),
-        )),
-        jwt_context: None,
-        session_context: None,
-        token_context: None,
-    };
-
-    let res = evaluate_with_test_trust(&bundle, &req).expect("evaluation");
-    assert!(
-        res.decision,
-        "shared scope should allow when user is in shared_with"
-    );
+        // When the policy decides, then the deny wins inside its scope and
+        // where the resource does not say, and nowhere else.
+        let response = evaluate_with_test_trust(&bundle, &request).expect("evaluation");
+        assert_eq!(
+            response.decision, allowed,
+            "{scope:?}, {properties}, granted here {granted_here}"
+        );
+    }
 }
 
 #[test]
@@ -1936,66 +1969,6 @@ fn evaluator_denies_resource_scope_when_resource_not_scoped() {
 }
 
 #[test]
-fn evaluator_allows_org_relationship_scope() {
-    let config = config_with_scope(Scope::OrgRelationship);
-    let bundle = compile_policy_bundle(&config, 1).expect("bundle");
-    let req = authz_types::EvaluationRequest {
-        subject: Subject::user("u1").with_properties(serde_json::json!({
-            "org_id": "org_1"
-        })),
-        resource: Resource::new("document", "doc1").with_properties(serde_json::json!({
-            "org_parents": ["org_1"]
-        })),
-        action: Action::new("read"),
-        context: Some(context_with_internal(
-            serde_json::json!({
-                "subject_parents": [ { "type": "role", "id": "reader" } ]
-            }),
-            default_internal_context(),
-        )),
-        jwt_context: None,
-        session_context: None,
-        token_context: None,
-    };
-
-    let res = evaluate_with_test_trust(&bundle, &req).expect("evaluation");
-    assert!(
-        res.decision,
-        "org relationship scope should allow when the principal's org is in org_parents"
-    );
-}
-
-#[test]
-fn evaluator_allows_group_relationship_scope() {
-    let config = config_with_scope(Scope::GroupRelationship);
-    let bundle = compile_policy_bundle(&config, 1).expect("bundle");
-    let req = authz_types::EvaluationRequest {
-        subject: Subject::user("u1").with_properties(serde_json::json!({
-            "group_id": "group_1"
-        })),
-        resource: Resource::new("document", "doc1").with_properties(serde_json::json!({
-            "group_parents": ["group_1"]
-        })),
-        action: Action::new("read"),
-        context: Some(context_with_internal(
-            serde_json::json!({
-                "subject_parents": [ { "type": "role", "id": "reader" } ]
-            }),
-            default_internal_context(),
-        )),
-        jwt_context: None,
-        session_context: None,
-        token_context: None,
-    };
-
-    let res = evaluate_with_test_trust(&bundle, &req).expect("evaluation");
-    assert!(
-        res.decision,
-        "group relationship scope should allow when the principal's group is in group_parents"
-    );
-}
-
-#[test]
 fn evaluator_denies_when_token_org_guard_missing_resource_org_id() {
     let config = config_with_scope(Scope::Tenant);
     let bundle = compile_policy_bundle(&config, 1).expect("bundle");
@@ -2005,7 +1978,7 @@ fn evaluator_denies_when_token_org_guard_missing_resource_org_id() {
         "token_org_id_present": true,
         "token_org_id": "org1",
         "token_owner_org_ids": ["org1"],
-        "allowed_actions": ["document:read"]
+        "token_permission_ids": ["document:reader"]
     }));
     let req = authz_types::EvaluationRequest {
         subject: Subject::user("u1"),
@@ -2039,7 +2012,7 @@ fn evaluator_allows_when_token_org_guard_matches() {
         "token_org_id_present": true,
         "token_org_id": "org1",
         "token_owner_org_ids": ["org1"],
-        "allowed_actions": ["document:read"]
+        "token_permission_ids": ["document:reader"]
     }));
     let req = authz_types::EvaluationRequest {
         subject: Subject::user("u1"),
@@ -2071,7 +2044,7 @@ fn evaluator_denies_when_token_action_not_allowed_even_with_role() {
     let internal = internal_context_with(serde_json::json!({
         "token_present": true,
         "token_valid": true,
-        "allowed_actions": []
+        "token_permission_ids": []
     }));
     let req = authz_types::EvaluationRequest {
         subject: Subject::user("u1"),
@@ -2108,7 +2081,6 @@ fn evaluator_denies_recent_auth_when_auth_age_too_old() {
         },
     );
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2190,7 +2162,6 @@ fn evaluator_allows_recent_auth_when_auth_age_within_limit() {
         },
     );
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2270,7 +2241,6 @@ fn evaluator_denies_when_mfa_age_missing() {
         },
     );
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2358,7 +2328,6 @@ fn evaluator_allows_when_mfa_age_within_limit() {
         },
     );
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2444,7 +2413,6 @@ fn evaluator_denies_when_required_amr_missing() {
         },
     );
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2527,7 +2495,6 @@ fn evaluator_allows_when_required_amr_present() {
         },
     );
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2611,7 +2578,6 @@ fn given_api_key_exempt_step_up_when_token_is_subject_key_or_delegated_then_only
         },
     );
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2659,7 +2625,7 @@ fn given_api_key_exempt_step_up_when_token_is_subject_key_or_delegated_then_only
             "token_present": true,
             "token_is_subject_credential": token_is_subject_credential,
             "token_valid": true,
-            "allowed_actions": ["document:read"],
+            "token_permission_ids": ["document:reader"],
             "session_present": false
         }));
         let req = authz_types::EvaluationRequest {
@@ -2688,7 +2654,6 @@ fn given_api_key_exempt_step_up_when_token_is_subject_key_or_delegated_then_only
 #[test]
 fn evaluator_denies_when_subject_has_wrong_linked_role() {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2749,7 +2714,7 @@ fn evaluator_denies_when_subject_has_wrong_linked_role() {
 }
 
 #[test]
-fn evaluator_keeps_allowed_actions_action_specific() {
+fn evaluator_keeps_token_permissions_permission_specific() {
     let config = config_with_reader_writer_roles();
     let bundle = compile_policy_bundle(&config, 1).expect("bundle");
     let req = authz_types::EvaluationRequest {
@@ -2763,7 +2728,7 @@ fn evaluator_keeps_allowed_actions_action_specific() {
             internal_context_with(serde_json::json!({
                 "token_present": true,
                 "token_valid": true,
-                "allowed_actions": ["document:read"]
+                "token_permission_ids": ["document:reader"]
             })),
         )),
         jwt_context: None,
@@ -2790,7 +2755,7 @@ fn evaluator_denies_when_token_invalid_even_if_link_matches() {
             internal_context_with(serde_json::json!({
                 "token_present": true,
                 "token_valid": false,
-                "allowed_actions": ["document:read"]
+                "token_permission_ids": ["document:reader"]
             })),
         )),
         jwt_context: None,
@@ -2821,7 +2786,7 @@ fn evaluator_denies_when_token_org_mismatches_resource_org() {
                 "token_org_id_present": true,
                 "token_org_id": "org-a",
                 "token_owner_org_ids": ["org-a"],
-                "allowed_actions": ["document:read"]
+                "token_permission_ids": ["document:reader"]
             })),
         )),
         jwt_context: None,
@@ -2836,7 +2801,6 @@ fn evaluator_denies_when_token_org_mismatches_resource_org() {
 #[test]
 fn evaluator_forbid_link_overrides_matching_permit_link() {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2857,13 +2821,11 @@ fn evaluator_forbid_link_overrides_matching_permit_link() {
                 resource_type: "document".into(),
                 action_name: "read".into(),
                 scopes: vec![Scope::Tenant],
-                limit: None,
             }],
             not_actions: vec![authz_types::RoleActionRef {
                 resource_type: "document".into(),
                 action_name: "read".into(),
                 scopes: vec![Scope::Tenant],
-                limit: None,
             }],
             assignment_policy: crate::bundle::permanent_assignment_policy(),
         }],
@@ -3089,10 +3051,6 @@ fn typed_internal_preparation_drops_wire_owned_generic_context() {
 
 #[test]
 fn diagnostics_retain_determining_policy_and_evaluation_error_categories() {
-    use std::str::FromStr;
-
-    use cedar_policy::PolicySet;
-
     let policies = PolicySet::from_str(
         r#"
         @id("allow_read") permit(principal, action, resource);
@@ -3128,10 +3086,6 @@ fn diagnostics_retain_determining_policy_and_evaluation_error_categories() {
 
 #[test]
 fn error_diagnostics_skip_policy_ids_on_healthy_allow_and_deny() {
-    use std::str::FromStr;
-
-    use cedar_policy::PolicySet;
-
     let request = authz_types::EvaluationRequest {
         subject: Subject::user("u1"),
         resource: Resource::new("document", "doc1"),
@@ -3158,10 +3112,6 @@ fn error_diagnostics_skip_policy_ids_on_healthy_allow_and_deny() {
 
 #[test]
 fn error_diagnostics_preserve_missing_entity_and_attribute_categories() {
-    use std::str::FromStr;
-
-    use cedar_policy::PolicySet;
-
     let request = authz_types::EvaluationRequest {
         subject: Subject::user("u1"),
         resource: Resource::new("document", "doc1"),
@@ -3305,7 +3255,7 @@ fn given_oversized_batch_when_evaluating_then_rejects_before_policy_access() {
     // allows.
     let config = config_with_scope(Scope::Tenant);
     let mut bundle = compile_policy_bundle(&config, 1).expect("bundle");
-    bundle.manifest.config_fingerprint = None;
+    bundle.manifest.config_fingerprint = String::new();
     let request = authz_types::EvaluationRequest {
         subject: Subject::user("u1"),
         resource: Resource::new("document", "doc1"),
@@ -3446,7 +3396,7 @@ fn given_compiled_bundle_when_validating_against_config_then_accepts_and_rejects
     // with.
     validate_bundle_for_config(&config, &bundle).expect("matching bundle should validate");
     let mut tampered = bundle;
-    tampered.manifest.config_fingerprint = Some("0".repeat(64));
+    tampered.manifest.config_fingerprint = "0".repeat(64);
     let error = validate_bundle_for_config(&config, &tampered)
         .expect_err("bundle from another configuration must be rejected");
 
@@ -3458,8 +3408,6 @@ fn given_compiled_bundle_when_validating_against_config_then_accepts_and_rejects
 fn given_trusted_values_when_policy_reads_them_then_all_converted_inputs_allow() {
     // Given trusted enrichment with nested records, sets, an entity escape,
     // resource attributes, context, and both subject/resource ancestry.
-    use cedar_policy::PolicySet;
-
     let request = authz_types::EvaluationRequest {
         subject: Subject::user("u1").with_properties(serde_json::json!({
             "profile": {"age": 42, "labels": ["staff", "reviewer"]},
@@ -3714,8 +3662,8 @@ fn given_schema_payloads_over_aggregate_limit_when_validating_then_rejects_befor
 {
     // Given individually bounded schema slices whose aggregate exceeds the
     // bundle ceiling.
-    let schema = "x".repeat(crate::bundle::SLICE_SOFT_MAX_BYTES);
-    let count = crate::bundle::BUNDLE_SCHEMA_MAX_BYTES / schema.len() + 1;
+    let schema = "x".repeat(crate::SLICE_SOFT_MAX_BYTES);
+    let count = crate::BUNDLE_SCHEMA_MAX_BYTES / schema.len() + 1;
     let schema_slices = (0..count)
         .map(|index| SchemaSlice {
             resource_type: format!("resource_{index}"),
@@ -3729,8 +3677,8 @@ fn given_schema_payloads_over_aggregate_limit_when_validating_then_rejects_befor
         policy_slices: Vec::<PolicySlice>::new(),
         manifest: BundleManifest {
             version: 1,
-            config_fingerprint: None,
-            base_schema_sha256: None,
+            config_fingerprint: String::new(),
+            base_schema_sha256: String::new(),
             schema_slices: Vec::<SliceMeta>::new(),
             policy_slices: Vec::<SliceMeta>::new(),
             compiled_at_ms: None,
@@ -3754,8 +3702,6 @@ fn given_schema_payloads_over_aggregate_limit_when_validating_then_rejects_befor
 #[test]
 fn given_cedar_extension_and_arithmetic_errors_when_diagnosing_then_fails_closed_with_category() {
     // Given policies that reach distinct Cedar evaluator error categories.
-    use cedar_policy::PolicySet;
-
     let request = authz_types::EvaluationRequest {
         subject: Subject::user("u1"),
         resource: Resource::new("document", "doc1"),

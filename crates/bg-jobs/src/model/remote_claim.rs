@@ -1,6 +1,7 @@
 use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{ExecutionContext, constants::REMOTE_CLAIM_VERSION};
 use crate::{
@@ -51,6 +52,56 @@ impl RemoteJobClaim {
         identity.extend_from_slice(self.job_id.as_bytes());
         identity.extend_from_slice(self.execution_id.as_bytes());
     }
+}
+
+impl RemoteJobClaim {
+    /// A claim for an effect owned by a durable row rather than a scheduler
+    /// execution, such as a work-pointer handler. The owner row's revision is
+    /// the fence. Every other field derives from the namespace and job, so a
+    /// replay at the same fence presents the identical descriptor, a newer
+    /// revision replaces it, and receipts stay bound to the job across fences.
+    pub fn for_owner_effect(namespace: Namespace, job_id: JobId, fence: NonZeroU64) -> Self {
+        let execution_id =
+            ExecutionId::from(owner_effect_bytes(b"execution", &namespace, &job_id, None));
+        let owner = OwnerId::from(owner_effect_bytes(b"owner", &namespace, &job_id, None));
+        let token = LeaseToken::from(owner_effect_bytes(
+            b"token",
+            &namespace,
+            &job_id,
+            Some(fence),
+        ));
+        Self {
+            namespace,
+            job_id,
+            execution_id,
+            owner,
+            token,
+            generation: 1,
+            fence,
+        }
+    }
+}
+
+fn owner_effect_bytes(
+    label: &[u8],
+    namespace: &Namespace,
+    job_id: &JobId,
+    fence: Option<NonZeroU64>,
+) -> [u8; 16] {
+    let mut digest = Sha256::new();
+    digest.update(b"bg-jobs/owner-effect-claim/");
+    digest.update(label);
+    let namespace = namespace.as_bytes();
+    digest.update((namespace.len() as u64).to_be_bytes());
+    digest.update(namespace);
+    digest.update(job_id.as_bytes());
+    if let Some(fence) = fence {
+        digest.update(fence.get().to_be_bytes());
+    }
+    let digest = digest.finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes
 }
 
 impl From<&ExecutionContext<'_>> for RemoteJobClaim {

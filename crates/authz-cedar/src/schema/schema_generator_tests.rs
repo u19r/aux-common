@@ -8,7 +8,6 @@ use crate::{generate_schema, to_pascal_case};
 #[test]
 fn schema_generation_includes_resources_and_actions() {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -52,7 +51,6 @@ fn schema_generation_includes_resources_and_actions() {
 fn given_generated_action_schema_when_reserved_context_keys_are_checked_then_only_authz_is_exposed()
 {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -85,7 +83,6 @@ fn given_generated_action_schema_when_reserved_context_keys_are_checked_then_onl
 #[test]
 fn multi_resource_schema_keeps_internal_context_bound_to_each_resource() {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![
             authz_types::ResourceType {
                 id: "document".into(),
@@ -140,7 +137,6 @@ fn multi_resource_schema_keeps_internal_context_bound_to_each_resource() {
 #[test]
 fn schema_generation_rejects_canonical_resource_name_collisions() {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![
             authz_types::ResourceType {
                 id: "billing__doc".into(),
@@ -179,7 +175,6 @@ fn schema_generation_rejects_canonical_resource_name_collisions() {
 #[test]
 fn schema_generation_rejects_resource_collision_with_reserved_entity() {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "user".into(),
             name: "User resource".into(),

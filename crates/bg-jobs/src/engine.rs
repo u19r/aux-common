@@ -27,6 +27,7 @@ use crate::{
 /// The runtime-neutral durable job engine over a caller-owned `JobStore`.
 pub struct JobSystem<S: JobStore> {
     pub(crate) journal: crate::journal::CommitJournal,
+    pub(crate) host: crate::drive::HostDrives,
     store: crate::store::ObservedStore<S>,
     registry: HandlerRegistry,
     seeds: Vec<NewJob>,
@@ -90,6 +91,7 @@ impl<S: JobStore> JobSystem<S> {
         let (registry, seeds, configured_catalog) = catalog.into_parts();
         Self {
             journal: crate::journal::CommitJournal::default(),
+            host: crate::drive::HostDrives::default(),
             store: crate::store::ObservedStore {
                 inner: store,
                 observer: Arc::new(NoopObserver),
@@ -266,8 +268,57 @@ impl<S: JobStore> JobSystem<S> {
         self.observer.observe(event);
     }
 
+    pub(crate) fn observe_dead_letter(
+        &self,
+        record: &crate::model::JobRecordV1,
+        outcome: crate::policy::OutcomeCode,
+    ) {
+        let kind = self
+            .registry()
+            .contains(&record.kind, record.schema_version)
+            .then(|| record.kind.clone());
+        self.observe(JobEvent::DeadLettered {
+            queue: record.queue.clone(),
+            kind,
+            outcome,
+        });
+    }
+
     pub(crate) fn observe_error(&self, event: SafeJobErrorEvent) {
         self.observer.observe_error(event);
+    }
+
+    /// Reports a drive that ended with an error, or, without one, by a panic
+    /// or a time limit. The caller goes on with the next drive.
+    pub fn observe_drive_failure(&self, error: Option<&JobSystemError<S::Error>>) {
+        self.observe_error(SafeJobErrorEvent {
+            kind: error.map_or(
+                crate::observer::SafeJobErrorKind::InvariantViolation,
+                JobSystemError::safe_kind,
+            ),
+            queue: None,
+            effect_mode: None,
+        });
+        self.observe(JobEvent::DriveStopped {
+            reason: crate::budget::DriveStopReason::StoreFailure,
+        });
+    }
+
+    pub(crate) fn observe_unserved(&self, jobs: crate::observer::UnservedJobs) {
+        self.observer.observe_unserved(&self.namespace, jobs);
+    }
+
+    pub(crate) fn observe_controller(&self, controller: &crate::observer::ControllerRestarts<'_>) {
+        self.observer
+            .observe_controller(&self.namespace, controller);
+    }
+
+    pub(crate) fn seeds(&self) -> &[NewJob] {
+        &self.seeds
+    }
+
+    pub(crate) fn observe_handler_cut(&self, cut: &crate::observer::HandlerCut<'_>) {
+        self.observer.observe_handler_cut(cut);
     }
 
     pub(crate) fn try_new_distributed(
@@ -365,6 +416,47 @@ impl<S: JobStore> JobSystem<S> {
         self.enqueue_impl(job, now).await
     }
 
+    /// Checks whether an elapsed retry window belongs to idle work that an
+    /// outage held up: a continued job, or a controller that this worker
+    /// registers and that never ran. Call only after the deadline has elapsed
+    /// so healthy claims never compare catalog definitions.
+    pub(crate) fn can_resume_resident_schedule(
+        &self,
+        record: &crate::model::JobRecordV1,
+    ) -> JobResult<bool, S::Error> {
+        match &record.state {
+            crate::model::JobState::Scheduled => {}
+            crate::model::JobState::Leased(_)
+            | crate::model::JobState::DeadLettered
+            | crate::model::JobState::Cancelled
+            | crate::model::JobState::Suspended => return Ok(false),
+        }
+        if record.attempts.is_some() || record.expires_at.is_some() {
+            return Ok(false);
+        }
+        // Continued work has run before and waits for its next turn. Its age
+        // window measures an outage of the hosts, not a failure of the job, so
+        // a host without the seed must not expire it either.
+        if record.checkpoint.is_some() {
+            return Ok(true);
+        }
+        let Some(seed) = self.seeds.iter().find(|seed| seed.job_id == record.job_id) else {
+            return Ok(false);
+        };
+        let persisted =
+            crate::codec::job_definition_digest(&crate::model::JobDefinition::from(record))?;
+        Ok(self.enqueue_definition_digest(seed)? == persisted)
+    }
+
+    /// A periodic controller: configured by this worker, or low-volume work
+    /// that has continued before. Being cut by a host never ends it.
+    pub(crate) fn is_resident_controller(&self, record: &crate::model::JobRecordV1) -> bool {
+        record.expires_at.is_none()
+            && (self.seeds.iter().any(|seed| seed.job_id == record.job_id)
+                || (record.checkpoint.is_some()
+                    && matches!(record.fairness, crate::policy::FairnessClass::LowVolume)))
+    }
+
     /// Ensures that a stable controller seed exists without replacing durable
     /// progress.
     ///
@@ -428,8 +520,11 @@ impl<S: JobStore> JobSystem<S> {
     ///
     /// The builder owns the catalog after construction, so callers do not need
     /// to unpack handler registrations or seed values to initialize a system.
-    /// Seeds are confirmed sequentially and the first unresolved or failed
-    /// seed stops initialization. Callers must wait for success before driving
+    /// A seed that a newer catalog dropped or changed is left to the newer
+    /// hosts and reported as already present. A dead-lettered controller gets
+    /// one new execution, after a pause that grows with each death since it last
+    /// succeeded; the drives do the same while the host runs. Seeds are confirmed sequentially and the first
+    /// unresolved or failed seed stops initialization. Callers must wait for success before driving
     /// work from this system.
     pub async fn ensure_seeds(
         &self,
@@ -448,6 +543,23 @@ impl<S: JobStore> JobSystem<S> {
         }
     }
 
+    /// Ensures one configured seed. Another host that starts at the same time
+    /// changes the shared catalog between the read and the write; the seed is
+    /// then checked again against the new catalog.
+    async fn ensure_configured_seed(
+        &self,
+        seed: &NewJob,
+        now: Timestamp,
+    ) -> JobResult<crate::model::EnqueueResult, S::Error> {
+        for _ in 1..crate::catalog::MAX_CATALOG_ATTEMPTS {
+            match crate::enqueue::ensure_configured_seed(self, seed.clone(), now).await {
+                Err(JobSystemError::CatalogConflict) => {}
+                result => return result,
+            }
+        }
+        crate::enqueue::ensure_configured_seed(self, seed.clone(), now).await
+    }
+
     async fn ensure_catalog_seeds(
         &self,
         now: Timestamp,
@@ -455,8 +567,7 @@ impl<S: JobStore> JobSystem<S> {
         self.initialize_catalog().await?;
         let mut results = Vec::with_capacity(self.seeds.len());
         for seed in &self.seeds {
-            let result = crate::enqueue::ensure_configured_seed(self, seed.clone(), now).await?;
-            results.push(result);
+            results.push(self.ensure_configured_seed(seed, now).await?);
         }
         Ok(results)
     }

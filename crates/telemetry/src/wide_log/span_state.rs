@@ -8,7 +8,6 @@ use crate::constants::FIELD_FEATURE;
 
 #[derive(Debug)]
 pub(crate) struct SpanState {
-    target: &'static str,
     name: &'static str,
     level: Level,
     started_at: Instant,
@@ -18,14 +17,8 @@ pub(crate) struct SpanState {
 }
 
 impl SpanState {
-    pub(crate) fn new(
-        target: &'static str,
-        name: &'static str,
-        level: Level,
-        fields: SpanFields,
-    ) -> Self {
+    pub(crate) fn new(name: &'static str, level: Level, fields: SpanFields) -> Self {
         Self {
-            target,
             name,
             level,
             started_at: Instant::now(),
@@ -38,7 +31,6 @@ impl SpanState {
     pub(crate) fn record_event(
         &mut self,
         name: &'static str,
-        target: &'static str,
         level: Level,
         mut fields: SpanFields,
     ) {
@@ -47,7 +39,6 @@ impl SpanState {
         self.events.push(SpanEvent {
             level,
             name,
-            target: target.to_string(),
             fields,
         });
     }
@@ -63,14 +54,13 @@ impl SpanState {
         let elapsed_ms: f64 = self.started_at.elapsed().as_micros() as f64 / 1000.0;
 
         SpanSnapshot {
-            target: self.target,
             name: self.name,
             level: self.level,
             duration_ms: elapsed_ms,
             fields: self.fields,
             events: self.events,
             children: self.children,
-            parent_target: None,
+            parent_name: None,
             depth: 0,
         }
     }
@@ -78,8 +68,7 @@ impl SpanState {
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct RootLogEntry {
-    pub(crate) target: &'static str,
-    pub(crate) name: &'static str,
+    pub(crate) span_name: Option<&'static str>,
     #[serde(serialize_with = "serialize_level")]
     pub(crate) level: Level,
     pub(crate) duration_ms: f64,
@@ -109,7 +98,6 @@ impl SpanSnapshotChild {
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct SpanSnapshot {
-    pub(crate) target: &'static str,
     pub(crate) name: &'static str,
     #[serde(serialize_with = "serialize_level")]
     pub(crate) level: Level,
@@ -121,7 +109,7 @@ pub(crate) struct SpanSnapshot {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) children: Vec<SpanSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) parent_target: Option<&'static str>,
+    pub(crate) parent_name: Option<&'static str>,
     #[serde(default)]
     pub(crate) depth: usize,
 }
@@ -142,7 +130,7 @@ impl SpanSnapshot {
         snapshot.children.clear();
         result.push(snapshot);
         for child in &mut self.children {
-            child.parent_target = Some(self.target);
+            child.parent_name = Some(self.name);
             child.depth = self.depth + 1;
             result.extend(child.flatten());
         }
@@ -204,7 +192,6 @@ pub(crate) struct SpanEvent {
     pub(crate) level: Level,
     #[serde(skip_serializing)]
     pub(crate) name: &'static str,
-    pub(crate) target: String,
     #[serde(flatten, skip_serializing_if = "SpanFields::is_empty")]
     pub(crate) fields: SpanFields,
 }

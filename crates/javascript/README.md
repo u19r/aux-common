@@ -127,7 +127,7 @@ It depends on this crate without `runtime`; native hosts never compile or link Q
 The default `runtime` feature enables the runtime and the build-time compiler.
 Without `runtime`, the guest producer activates neither Wasmtime nor the native precompiler.
 
-Build prerequisites: Rust 1.100.0 with `wasm32-wasip1` and Clippy, and an explicit WASI SDK 24.0 path.
+Build prerequisites: Rust 1.101.0 with `wasm32-wasip1` and Clippy, and an explicit WASI SDK 24.0 path.
 Set `CARGO_TARGET_DIR` to an isolated build directory and `WASI_SDK` to the SDK directory.
 
 Artifact regeneration commands require the full development checkout, which includes the
@@ -143,7 +143,7 @@ and its provenance; ordinary library builds do not require those maintenance too
 Review import policy whenever artifact imports or exports change.
 Review [Wasmtime advisories](https://github.com/bytecodealliance/wasmtime/security/advisories) and
 [QuickJS-NG advisories](https://github.com/quickjs-ng/quickjs/security/advisories) before artifact updates.
-rquickjs 0.14.0 vendors QuickJS-NG 0.16.2.
+rquickjs 0.15.0 vendors QuickJS-NG 0.18.0.
 The artifact manifest records source and lock hashes, vendored source identity, licenses and toolchain versions.
 Guest dependency audits remain separate because workspace gates cannot inspect an excluded workspace.
 

@@ -11,7 +11,9 @@ repository.workspace = true
 [dependencies]
 base64 = { workspace = true }
 ciborium = { workspace = true }
+ed25519-dalek = { workspace = true }
 p256 = { workspace = true, features = ["ecdsa"] }
+rsa = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -22,6 +24,7 @@ url = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 alloc-counter = { workspace = true }
+aws-lc-rs = { workspace = true }
 proptest = { workspace = true }
 
 [lints]

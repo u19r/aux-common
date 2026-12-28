@@ -28,8 +28,10 @@ fn given_valid_none_attestation_when_registering_then_return_credential_material
     .expect("valid registration");
 
     assert_eq!(result.credential_id, b"credential");
-    assert_eq!(result.public_key.algorithm, -7);
-    assert_eq!(result.public_key.curve, 1);
+    assert_eq!(
+        result.public_key.algorithm(),
+        webauthn_core::CoseAlgorithm::Es256
+    );
     assert_eq!(result.aaguid, [0; 16]);
     assert_eq!(result.sign_count, 0);
     assert!(!result.user_verified);
@@ -92,6 +94,7 @@ fn given_valid_assertion_when_verifying_then_return_result_and_counter() {
         authenticator_data: &fixture.assertion_authenticator_data,
         signature: &fixture.assertion_signature,
         credential_public_key_cose: &fixture.cose_key,
+        credential_algorithm: webauthn_core::CoseAlgorithm::Es256,
         credential_id: b"credential",
         previous_sign_count: 4,
         policy: &policy,
@@ -130,6 +133,7 @@ fn given_changed_challenge_when_asserting_then_reject_without_success() {
             authenticator_data: &fixture.assertion_authenticator_data,
             signature: &fixture.assertion_signature,
             credential_public_key_cose: &fixture.cose_key,
+            credential_algorithm: webauthn_core::CoseAlgorithm::Es256,
             credential_id: b"credential",
             previous_sign_count: 4,
             policy: &policy,
@@ -177,6 +181,7 @@ fn given_each_counter_transition_when_asserting_then_return_status() {
             authenticator_data: &fixture.assertion_authenticator_data,
             signature: &fixture.assertion_signature,
             credential_public_key_cose: &fixture.cose_key,
+            credential_algorithm: webauthn_core::CoseAlgorithm::Es256,
             credential_id: b"credential",
             previous_sign_count: previous,
             policy: &policy,

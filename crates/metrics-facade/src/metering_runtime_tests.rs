@@ -3,6 +3,8 @@ use std::{
     time::Duration,
 };
 
+use buffered_writes::NoopWriteObserver;
+
 use super::{
     AtomicSink, BufferStats, BufferedMetering, Deadline, LambdaExtensionClient, LambdaIpcConfig,
     LifecycleError, MeteringAttempt, MeteringError, MeteringSetupError, OperationId,
@@ -107,6 +109,7 @@ async fn given_stopped_extension_when_function_submits_then_transport_failure_pr
     })
     .unwrap();
     let server = BufferedMetering::builder("runtime/v1", sink)
+        .with_observer(NoopWriteObserver)
         .build_extension(ipc_config())
         .await
         .unwrap();
@@ -164,6 +167,7 @@ async fn given_extension_metering_when_invocations_complete_then_identity_fencin
     })
     .unwrap();
     let server = BufferedMetering::builder("runtime/v1", sink)
+        .with_observer(NoopWriteObserver)
         .flush_policy(|_: &BufferStats| false)
         .build_extension(ipc_config())
         .await
@@ -259,6 +263,7 @@ async fn given_invalid_extension_setup_when_built_then_configuration_and_lifecyc
     };
     assert!(matches!(
         BufferedMetering::builder("", sink())
+            .with_observer(NoopWriteObserver)
             .build_extension(ipc_config())
             .await,
         Err(MeteringSetupError::Configuration(_))
@@ -268,6 +273,7 @@ async fn given_invalid_extension_setup_when_built_then_configuration_and_lifecyc
         LambdaIpcConfig::try_new(occupied.local_addr().unwrap(), "runtime-test-token").unwrap();
     assert!(matches!(
         BufferedMetering::builder("runtime/v1", sink())
+            .with_observer(NoopWriteObserver)
             .build_extension(config)
             .await,
         Err(MeteringSetupError::Lifecycle(

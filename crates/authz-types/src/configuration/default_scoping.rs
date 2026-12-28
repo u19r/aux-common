@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 /// Default scoping configuration applied before policy evaluation.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct DefaultScopingConfig {
     /// Global scoping pattern for resources.
     pub pattern: ScopingPattern,
@@ -27,7 +27,8 @@ impl Default for DefaultScopingConfig {
 }
 
 /// Standard scoping patterns.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ScopingPattern {
     /// All resources belong to an org. Users must be org members.
@@ -44,7 +45,8 @@ pub enum ScopingPattern {
 }
 
 /// Configuration for a scoping pattern.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ScopingPatternConfig {
     /// Field on resource that contains the org ID.
     #[serde(default = "default_org_field")]
@@ -80,7 +82,8 @@ impl Default for ScopingPatternConfig {
 }
 
 /// Per-resource-type scoping configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ResourceScopingConfig {
     pub pattern: ScopingPattern,
     #[serde(default)]

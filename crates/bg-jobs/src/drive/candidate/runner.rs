@@ -6,7 +6,11 @@ use super::{
 };
 use crate::{
     budget::{DriveReport, DriveRequest, DriveStopReason},
-    drive::{claim_deadline_reached, scheduler::DriveClock},
+    drive::{
+        claim_deadline_reached,
+        constants::{CUT_MARGIN_DIVISOR, MAX_CUT_MARGIN},
+        scheduler::DriveClock,
+    },
     engine::JobSystem,
     error::{JobResult, JobSystemError},
     lifecycle::{ClaimRecordInput, ClaimRoute, ClaimedJob, claim_record_with_capacity},
@@ -33,7 +37,6 @@ pub(in crate::drive) enum CandidateResult {
     Cancelled,
     Unregistered,
     LeaseConflict,
-    Capacity,
     Deadline,
 }
 
@@ -41,7 +44,7 @@ pub(in crate::drive) fn apply_candidate_result(
     report: &mut DriveReport,
     result: CandidateResult,
     max_completion_details: u32,
-) -> bool {
+) {
     match result {
         CandidateResult::Completed(completion) => {
             report.counts.claimed += 1;
@@ -66,17 +69,8 @@ pub(in crate::drive) fn apply_candidate_result(
         }
         CandidateResult::Unregistered => {}
         CandidateResult::LeaseConflict => report.counts.lease_conflicts += 1,
-        CandidateResult::Capacity => {
-            report.counts.capacity_deferrals += 1;
-            report.stop_reason = DriveStopReason::Capacity;
-            return true;
-        }
-        CandidateResult::Deadline => {
-            report.stop_reason = DriveStopReason::Deadline;
-            return true;
-        }
+        CandidateResult::Deadline => report.stop_reason = DriveStopReason::Deadline,
     }
-    false
 }
 
 pub(in crate::drive) async fn process_candidate<S: JobStore>(
@@ -86,7 +80,7 @@ pub(in crate::drive) async fn process_candidate<S: JobStore>(
     clock: DriveClock<impl Fn() -> MonotonicDeadline + Send + Sync>,
 ) -> JobResult<CandidateResult, S::Error> {
     let now = clock.wall_now()?;
-    if let Some(result) = precheck_candidate(system, request, &candidate, now).await? {
+    if let Some(result) = precheck_candidate(system, &candidate, now).await? {
         return Ok(result);
     }
     let Some(registration) = find_registration(system, &candidate) else {
@@ -208,7 +202,6 @@ async fn claim_candidate<S: JobStore>(
 
 async fn precheck_candidate<S: JobStore>(
     system: &JobSystem<S>,
-    request: &DriveRequest,
     candidate: &Candidate,
     now: Timestamp,
 ) -> JobResult<Option<CandidateResult>, S::Error> {
@@ -216,7 +209,8 @@ async fn precheck_candidate<S: JobStore>(
         .record
         .expires_at
         .is_some_and(|expiry| expiry <= now)
-        || candidate.record.retention_deadline <= now;
+        || (candidate.record.retention_deadline <= now
+            && !system.can_resume_resident_schedule(&candidate.record)?);
     let can_expire = match &candidate.record.state {
         JobState::Scheduled => expired,
         JobState::Leased(lease) if lease.expires_at <= now => {
@@ -247,13 +241,6 @@ async fn precheck_candidate<S: JobStore>(
             | crate::failure::ExpiryResult::Unchanged => {}
         }
     }
-    if candidate.record.payload.total_length as usize > request.max_payload_bytes_in_flight().get()
-    {
-        system.observe(crate::observer::JobEvent::CapacityLimited {
-            resource: crate::observer::CapacityResource::PayloadBytes,
-        });
-        return Ok(Some(CandidateResult::Capacity));
-    }
     Ok(None)
 }
 
@@ -275,12 +262,13 @@ async fn execute_claim<S: JobStore>(
     } = execution;
     let now = clock.wall_now()?;
     let lease = crate::transition::current_lease(system, &claimed, now)?;
-    let finish_by = finish_by.min(clock.deadline_at(lease.expires_at)?);
+    let finish_by = finish_by.min(clock.deadline_at(handler_cut_at(lease.expires_at, now)?)?);
     observe_claimed(system, &claimed);
     if finish_by.is_at_or_before(clock.now()) {
-        return apply_outcome(system, claimed, deadline_outcome(now)?, now).await;
+        return settle_cut_handler(system, claimed, None, now).await;
     }
     let payload = claimed.payload().clone();
+    let previous_checkpoint = claimed.record().checkpoint.clone();
     let mut checkpoint = ClaimCheckpoint {
         system,
         claim: &mut claimed,
@@ -298,9 +286,58 @@ async fn execute_claim<S: JobStore>(
     .await?;
     let outcome = match outcome {
         HandlerExecution::Outcome(outcome) => outcome,
-        HandlerExecution::Deadline => return Ok(CandidateResult::Deadline),
+        HandlerExecution::Deadline => {
+            return settle_cut_handler(
+                system,
+                claimed,
+                previous_checkpoint.as_ref(),
+                clock.wall_now()?,
+            )
+            .await;
+        }
     };
     apply_outcome(system, claimed, outcome, clock.wall_now()?).await
+}
+
+/// The time at which a handler is cut, a little before its lease ends, so that
+/// the claim still allows to write what follows.
+fn handler_cut_at(
+    lease_ends_at: Timestamp,
+    now: Timestamp,
+) -> Result<Timestamp, crate::error::ValidationError> {
+    let margin = lease_ends_at.duration_since(now).unwrap_or_default() / CUT_MARGIN_DIVISOR;
+    lease_ends_at.checked_sub(margin.min(MAX_CUT_MARGIN))
+}
+
+/// Writes the outcome of a handler that ran out of time. New progress goes on
+/// at once from its checkpoint; without progress the attempt counts and backs
+/// off. After the lease has ended nothing is written: the job is reclaimed.
+async fn settle_cut_handler<S: JobStore>(
+    system: &JobSystem<S>,
+    claimed: ClaimedJob,
+    previous_checkpoint: Option<&Bytes>,
+    now: Timestamp,
+) -> JobResult<CandidateResult, S::Error> {
+    let record = claimed.record();
+    let checkpoint = record
+        .checkpoint
+        .clone()
+        .filter(|checkpoint| Some(checkpoint) != previous_checkpoint);
+    system.observe_handler_cut(&crate::observer::HandlerCut {
+        queue: &record.queue,
+        kind: &record.kind,
+        progressed: checkpoint.is_some(),
+    });
+    if !matches!(&record.state, JobState::Leased(lease) if lease.expires_at > now) {
+        return Ok(CandidateResult::Deadline);
+    }
+    let result = match checkpoint {
+        Some(checkpoint) => {
+            crate::failure::continue_claim(system, claimed, now, checkpoint, now).await?
+        }
+        None => crate::failure::retry_cut_claim(system, claimed, now).await?,
+    };
+    Ok(result.into())
 }
 
 fn observe_claimed<S: JobStore>(system: &JobSystem<S>, claimed: &ClaimedJob) {
@@ -314,34 +351,27 @@ fn observe_claimed<S: JobStore>(system: &JobSystem<S>, claimed: &ClaimedJob) {
     });
 }
 
-fn deadline_outcome(
-    now: Timestamp,
-) -> Result<crate::model::JobOutcome, crate::error::ValidationError> {
-    Ok(crate::model::JobOutcome::Retry {
-        class: crate::policy::RetryClass::Transient,
-        not_before: Some(now),
-        code: crate::policy::OutcomeCode::try_new("drive_deadline")?,
-    })
-}
-
 async fn apply_outcome<S: JobStore>(
     system: &JobSystem<S>,
     claimed: ClaimedJob,
     outcome: crate::model::JobOutcome,
     now: Timestamp,
 ) -> JobResult<CandidateResult, S::Error> {
-    match crate::failure::apply_outcome(system, claimed, outcome, now).await? {
-        crate::failure::OutcomeResult::Completed(completion) => {
-            Ok(CandidateResult::Completed(completion))
+    crate::failure::apply_outcome(system, claimed, outcome, now)
+        .await
+        .map(Into::into)
+}
+
+impl From<crate::failure::OutcomeResult> for CandidateResult {
+    fn from(result: crate::failure::OutcomeResult) -> Self {
+        use crate::failure::OutcomeResult;
+        match result {
+            OutcomeResult::Completed(completion) => Self::Completed(completion),
+            OutcomeResult::Continued { not_before } => Self::Continued { not_before },
+            OutcomeResult::Retried { not_before, .. } => Self::Retried { not_before },
+            OutcomeResult::DeadLettered { .. } => Self::DeadLettered,
+            OutcomeResult::Cancelled => Self::Cancelled,
         }
-        crate::failure::OutcomeResult::Continued { not_before } => {
-            Ok(CandidateResult::Continued { not_before })
-        }
-        crate::failure::OutcomeResult::Retried { not_before, .. } => {
-            Ok(CandidateResult::Retried { not_before })
-        }
-        crate::failure::OutcomeResult::DeadLettered { .. } => Ok(CandidateResult::DeadLettered),
-        crate::failure::OutcomeResult::Cancelled => Ok(CandidateResult::Cancelled),
     }
 }
 

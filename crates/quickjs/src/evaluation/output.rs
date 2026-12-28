@@ -16,5 +16,5 @@ pub(super) fn encode_result<'js>(
     if rendered.len() > MAX_RESULT_BYTES {
         return Err(GuestFailure::OutputTooLarge);
     }
-    RawValue::from_string(rendered.as_str().to_owned()).map_err(|_| GuestFailure::InvalidOutput)
+    serde_json::from_slice(rendered.as_bytes()).map_err(|_| GuestFailure::InvalidOutput)
 }

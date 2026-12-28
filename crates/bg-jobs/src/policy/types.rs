@@ -30,9 +30,9 @@ impl FairnessPath {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FairnessClass {
     Scoped(FairnessPath),
-    /// The aggregate unscoped lane for low-throughput work. It permits one
-    /// unresolved service at a time; a later drive restores eligibility after
-    /// reconciling the preceding durable lifecycle result.
+    /// The aggregate unscoped lane for low-throughput work. It permits half of
+    /// a drive's concurrency in unresolved services; a later drive restores
+    /// eligibility after reconciling the preceding durable lifecycle result.
     LowVolume,
 }
 

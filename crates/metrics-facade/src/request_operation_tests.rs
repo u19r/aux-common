@@ -11,7 +11,7 @@ use metrics::{
 use super::{RequestOperation, request_storage_operation_histogram};
 
 fn record_storage_operation_duration(operation: &'static str, duration: Duration) {
-    request_storage_operation_histogram(operation).record(duration.as_secs_f64());
+    request_storage_operation_histogram(operation).record(duration.as_secs_f64() * 1000.0);
 }
 
 #[derive(Default)]
@@ -48,7 +48,7 @@ impl Recorder for Capture {
 impl Capture {
     fn values(&self, api: &str, storage: &str) -> Vec<f64> {
         let key = Key::from_parts(
-            "http_storage_operation_duration_seconds",
+            "http_storage_operation_duration_ms",
             &[
                 ("api_operation", api.to_owned()),
                 ("storage_operation", storage.to_owned()),
@@ -74,7 +74,7 @@ fn run(capture: &Capture, future: impl std::future::Future<Output = ()>) {
 }
 
 #[test]
-fn given_known_durations_when_recorded_then_counts_sums_and_seconds_are_exact() {
+fn given_known_durations_when_recorded_then_counts_sums_and_milliseconds_are_exact() {
     let capture = Capture::default();
     run(
         &capture,
@@ -84,10 +84,10 @@ fn given_known_durations_when_recorded_then_counts_sums_and_seconds_are_exact() 
             record_storage_operation_duration("transact_write_items", Duration::from_millis(40));
         }),
     );
-    assert_eq!(capture.values("POST /example", "get_item"), [0.025, 0.005]);
+    assert_eq!(capture.values("POST /example", "get_item"), [25.0, 5.0]);
     assert_eq!(
         capture.values("POST /example", "transact_write_items"),
-        [0.04]
+        [40.0]
     );
     assert_eq!(capture.0.lock().unwrap().len(), 2);
 }
@@ -109,9 +109,10 @@ fn given_interleaved_requests_when_calls_complete_then_each_operation_keeps_its_
         );
         record_storage_operation_duration("unscoped", Duration::from_millis(99));
     });
-    assert_eq!(capture.values("POST /first", "get_item"), [0.011]);
-    assert_eq!(capture.values("GET /second", "get_item"), [0.022, 0.033]);
-    assert_eq!(capture.0.lock().unwrap().len(), 2);
+    assert_eq!(capture.values("POST /first", "get_item"), [11.0]);
+    assert_eq!(capture.values("GET /second", "get_item"), [22.0, 33.0]);
+    assert_eq!(capture.values("unattributed", "unscoped"), [99.0]);
+    assert_eq!(capture.0.lock().unwrap().len(), 3);
 }
 
 #[test]
@@ -130,8 +131,9 @@ fn given_cost_inherited_worker_when_spawned_then_request_operation_is_not_inheri
             })
         }),
     );
-    assert_eq!(capture.values("POST /foreground", "get_item"), [0.007]);
-    assert_eq!(capture.0.lock().unwrap().len(), 1);
+    assert_eq!(capture.values("POST /foreground", "get_item"), [7.0]);
+    assert_eq!(capture.values("unattributed", "worker"), [99.0]);
+    assert_eq!(capture.0.lock().unwrap().len(), 2);
 }
 
 #[test]
@@ -151,8 +153,9 @@ fn given_cancelled_request_when_next_request_runs_then_context_does_not_leak() {
             })
             .await;
     });
-    assert_eq!(capture.values("GET /next", "get_item"), [0.003]);
-    assert_eq!(capture.0.lock().unwrap().len(), 1);
+    assert_eq!(capture.values("GET /next", "get_item"), [3.0]);
+    assert_eq!(capture.values("unattributed", "outside"), [99.0]);
+    assert_eq!(capture.0.lock().unwrap().len(), 2);
 }
 
 #[test]
@@ -165,7 +168,7 @@ fn given_oversized_operation_when_scoped_then_label_uses_fixed_fallback() {
             record_storage_operation_duration("get_item", Duration::from_millis(2));
         }),
     );
-    assert_eq!(capture.values("_unmatched", "get_item"), [0.002]);
+    assert_eq!(capture.values("_unmatched", "get_item"), [2.0]);
 }
 
 #[test]
@@ -181,12 +184,13 @@ fn given_foreground_call_handle_when_native_work_is_handed_off_then_only_that_ca
         .block_on(RequestOperation::from("POST /native").scope(async {
             let native = request_storage_operation_histogram("get_item");
             tokio::spawn(async move {
-                native.record(0.004);
+                native.record(4.0);
                 record_storage_operation_duration("unrelated_worker", Duration::from_millis(99));
             })
             .await
             .unwrap();
         }));
-    assert_eq!(capture.values("POST /native", "get_item"), [0.004]);
-    assert_eq!(capture.0.lock().unwrap().len(), 1);
+    assert_eq!(capture.values("POST /native", "get_item"), [4.0]);
+    assert_eq!(capture.values("unattributed", "unrelated_worker"), [99.0]);
+    assert_eq!(capture.0.lock().unwrap().len(), 2);
 }

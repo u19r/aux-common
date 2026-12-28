@@ -136,6 +136,9 @@ pub struct AssertionInput<'a> {
     pub authenticator_data: &'a [u8],
     pub signature: &'a [u8],
     pub credential_public_key_cose: &'a [u8],
+    /// Algorithm stored with the credential at registration. A stored key
+    /// whose COSE algorithm differs is refused.
+    pub credential_algorithm: CoseAlgorithm,
     pub credential_id: &'a [u8],
     pub previous_sign_count: u32,
     pub policy: &'a RpPolicy,
@@ -198,15 +201,74 @@ pub struct RegistrationResult {
     pub aaguid: [u8; 16],
     pub sign_count: u32,
     pub user_verified: bool,
+    /// BE flag: the credential may be backed up. It never changes.
+    pub backup_eligible: bool,
+    /// BS flag: the credential is backed up now. Never set without
+    /// `backup_eligible`.
+    pub backup_state: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CosePublicKey {
-    pub algorithm: i64,
-    pub curve: i64,
-    pub x: [u8; 32],
-    pub y: [u8; 32],
+/// COSE signature algorithms a relying party may offer in
+/// `pubKeyCredParams` (WebAuthn L3 section 5.3, IANA COSE registry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoseAlgorithm {
+    /// ECDSA with SHA-256 over P-256 (`-7`).
+    Es256,
+    /// EdDSA over Ed25519 (`-8`).
+    EdDsa,
+    /// RSASSA-PKCS1-v1_5 with SHA-256 (`-257`), 2048 to 4096 bit moduli.
+    Rs256,
 }
+
+impl CoseAlgorithm {
+    /// Every supported algorithm in relying-party preference order.
+    pub const ALL: [Self; 3] = [Self::Es256, Self::EdDsa, Self::Rs256];
+
+    /// The IANA COSE algorithm identifier.
+    #[must_use]
+    pub const fn identifier(self) -> i64 {
+        match self {
+            Self::Es256 => -7,
+            Self::EdDsa => -8,
+            Self::Rs256 => -257,
+        }
+    }
+
+    /// The supported algorithm named by an IANA COSE identifier.
+    #[must_use]
+    pub const fn from_identifier(identifier: i64) -> Option<Self> {
+        match identifier {
+            -7 => Some(Self::Es256),
+            -8 => Some(Self::EdDsa),
+            -257 => Some(Self::Rs256),
+            _ => None,
+        }
+    }
+}
+
+/// A validated credential public key. Each variant carries exactly the
+/// parameters its COSE key type defines; coordinates and moduli are public.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CosePublicKey {
+    /// EC2 key (`kty` 2) on P-256 (`crv` 1).
+    Es256 { x: [u8; 32], y: [u8; 32] },
+    /// OKP key (`kty` 1) on Ed25519 (`crv` 6).
+    EdDsa { x: [u8; 32] },
+    /// RSA key (`kty` 3): big-endian modulus and public exponent.
+    Rs256 { n: Vec<u8>, e: Vec<u8> },
+}
+
+impl CosePublicKey {
+    #[must_use]
+    pub const fn algorithm(&self) -> CoseAlgorithm {
+        match self {
+            Self::Es256 { .. } => CoseAlgorithm::Es256,
+            Self::EdDsa { .. } => CoseAlgorithm::EdDsa,
+            Self::Rs256 { .. } => CoseAlgorithm::Rs256,
+        }
+    }
+}
+
 use base64::Engine as _;
 
 use crate::constants::{MAX_CHALLENGE_BYTES, MIN_CHALLENGE_BYTES};

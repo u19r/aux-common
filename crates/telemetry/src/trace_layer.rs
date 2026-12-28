@@ -1,6 +1,8 @@
 use std::{
     convert::TryFrom,
     net::{IpAddr, SocketAddr},
+    sync::Arc,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -11,7 +13,8 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use metrics_facade::{RequestOperation, counter, histogram};
+use metrics_facade::{MetricLabel, RequestOperation};
+use tower::{Layer, Service, layer::util::Stack, util::MapRequestLayer};
 use tower_http::{
     classify::{ServerErrorsAsFailures, ServerErrorsFailureClass, SharedClassifier},
     trace::{DefaultOnBodyChunk, DefaultOnEos, DefaultOnRequest, TraceLayer},
@@ -33,7 +36,9 @@ pub struct SlowOperationLogState {
     pub cost_collection: RequestCostCollection,
 }
 
-pub type RequestTraceLayer = TraceLayer<
+pub type RequestTraceLayer = Stack<HttpTraceLayer, MapRequestLayer<AttachContextFn>>;
+type AttachContextFn = fn(http::Request<Body>) -> http::Request<Body>;
+type HttpTraceLayer = TraceLayer<
     SharedClassifier<ServerErrorsAsFailures>,
     MakeSpanFn,
     DefaultOnRequest,
@@ -48,19 +53,79 @@ type OnResponseFn = fn(&http::Response<Body>, Duration, &Span);
 type OnFailureFn = fn(ServerErrorsFailureClass, Duration, &Span);
 
 pub fn request_trace_layer() -> RequestTraceLayer {
-    TraceLayer::new_for_http()
+    let trace = TraceLayer::new_for_http()
         .make_span_with(make_span as MakeSpanFn)
         .on_response(on_response as OnResponseFn)
-        .on_failure(on_failure as OnFailureFn)
+        .on_failure(on_failure as OnFailureFn);
+    Stack::new(
+        trace,
+        MapRequestLayer::new(attach_context as AttachContextFn),
+    )
 }
 
-/// Attribute storage only while polling the request's own future. Install
-/// outside synchronous request middleware; spawned workers do not inherit it.
-pub async fn request_operation_scope(request: http::Request<Body>, next: Next) -> Response {
-    let operation = format!("{} {}", request.method(), bounded_operation_path(&request));
-    RequestOperation::from(operation.as_str())
-        .scope(next.run(request))
-        .await
+fn attach_context(mut request: http::Request<Body>) -> http::Request<Body> {
+    let context = TraceContext::from_headers(request.headers());
+    request.extensions_mut().insert(context);
+    request
+}
+
+/// Only standard methods may become metric labels, including on unmatched
+/// routes.
+pub(crate) fn bounded_method(method: &http::Method) -> &'static str {
+    match *method {
+        http::Method::GET => "GET",
+        http::Method::HEAD => "HEAD",
+        http::Method::OPTIONS => "OPTIONS",
+        http::Method::POST => "POST",
+        http::Method::PUT => "PUT",
+        http::Method::PATCH => "PATCH",
+        http::Method::DELETE => "DELETE",
+        http::Method::CONNECT => "CONNECT",
+        http::Method::TRACE => "TRACE",
+        _ => "OTHER",
+    }
+}
+
+/// Install outside synchronous request middleware. Spawned workers do not
+/// inherit the request's storage attribution.
+#[derive(Clone, Copy)]
+pub struct RequestOperationLayer;
+
+#[derive(Clone)]
+pub struct RequestOperationService<S>(S);
+
+impl<S> Layer<S> for RequestOperationLayer {
+    type Service = RequestOperationService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        RequestOperationService(inner)
+    }
+}
+
+impl<S: Service<http::Request<Body>>> Service<http::Request<Body>> for RequestOperationService<S> {
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = tokio::task::futures::TaskLocalFuture<Arc<str>, S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let operation = operation_name(
+            bounded_method(request.method()),
+            bounded_operation_path(&request),
+        );
+        RequestOperation::from(operation.as_str()).scope_call(|| self.0.call(request))
+    }
+}
+
+fn operation_name(method: &str, path: &str) -> String {
+    let mut operation = String::with_capacity(method.len() + 1 + path.len());
+    operation.push_str(method);
+    operation.push(' ');
+    operation.push_str(path);
+    operation
 }
 
 pub async fn slow_operation_log(
@@ -68,72 +133,104 @@ pub async fn slow_operation_log(
     request: http::Request<Body>,
     next: Next,
 ) -> Response {
-    let request_span = tracing::Span::current();
-    let observation = RequestObservation::new(&request);
-    let trace_context = TraceContext::from_headers(request.headers());
-    let response = async {
-        if state.cost_collection.is_enabled() {
-            metrics_facade::set_request_cost_operation(&observation.operation_name);
-        }
-        let mut response = next.run(request).await;
-        observation
-            .finalize_response(&mut response, state.cost_collection)
-            .await;
-        trace_context.write_forward_headers(response.headers_mut());
-        response
-    };
-    let response = if state.cost_collection.is_enabled() {
-        metrics_facade::begin_request_cost_collection(observation.request_id.clone(), || response)
+    state.log(request, next, None).await
+}
+
+impl SlowOperationLogState {
+    /// A server can supply its validated caller label for the warning event.
+    /// It is independent of the generated request ID and never a metric label.
+    pub async fn log(
+        self,
+        request: http::Request<Body>,
+        next: Next,
+        client_request_id: Option<&str>,
+    ) -> Response {
+        let observation = RequestObservation::new(&request);
+        // The slow-operation middleware can also be mounted on its own.
+        let trace_context = request
+            .extensions()
+            .get::<TraceContext>()
+            .cloned()
+            .unwrap_or_else(|| TraceContext::from_headers(request.headers()));
+        let response = async {
+            if self.cost_collection.is_enabled() {
+                metrics_facade::set_request_cost_operation(&observation.operation_name);
+            }
+            let mut response = next.run(request).await;
+            let elapsed = observation.started.elapsed();
+            observation.record_slow_operation(
+                &response,
+                &self.thresholds,
+                &trace_context,
+                client_request_id,
+                elapsed,
+            );
+            observation
+                .finalize_response(&mut response, self.cost_collection, elapsed)
+                .await;
+            trace_context.write_forward_headers(response.headers_mut());
+            response
+        };
+        if self.cost_collection.is_enabled() {
+            metrics_facade::begin_request_cost_collection(
+                observation.request_id().map(str::to_owned),
+                || response,
+            )
             .await
-    } else {
-        response.await
-    };
-    observation.record_slow_operation(&response, &state.thresholds, &request_span);
-    response
+        } else {
+            response.await
+        }
+    }
 }
 
 struct RequestObservation {
-    method: http::Method,
-    operation_path: String,
-    operation_name: String,
-    request_id: Option<String>,
+    method: &'static str,
+    operation_name: Arc<str>,
+    request_id: Option<http::HeaderValue>,
     request_bytes: u64,
     started: Instant,
 }
 
 impl RequestObservation {
     fn new(request: &http::Request<Body>) -> Self {
-        let method = request.method().clone();
-        let operation_path = bounded_operation_path(request).to_owned();
-        let operation_name = format!("{method} {operation_path}");
+        let method = bounded_method(request.method());
+        let path = bounded_operation_path(request);
+        // Standalone and nested loggers can have a different matched route.
+        let operation_name = RequestOperation::current()
+            .filter(|name| name.split_once(' ') == Some((method, path)))
+            .unwrap_or_else(|| Arc::from(operation_name(method, path)));
         Self {
             method,
-            operation_path,
             operation_name,
-            request_id: request
-                .headers()
-                .get(HEADER_REQUEST_ID)
-                .and_then(|value| value.to_str().ok())
-                .map(ToOwned::to_owned),
+            request_id: request.headers().get(HEADER_REQUEST_ID).cloned(),
             request_bytes: content_length_or_body_size_hint(request.headers(), request.body()),
             started: Instant::now(),
         }
+    }
+
+    fn request_id(&self) -> Option<&str> {
+        self.request_id.as_ref()?.to_str().ok()
     }
 
     fn record_slow_operation(
         &self,
         response: &Response,
         thresholds: &SlowOperationThresholds,
-        span: &Span,
+        trace_context: &TraceContext,
+        client_request_id: Option<&str>,
+        elapsed: Duration,
     ) {
-        let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let threshold_ms = thresholds.threshold_ms_for(&self.operation_name);
         if duration_ms <= threshold_ms {
             return;
         }
-        let _entered = span.enter();
-        tracing::warn!(target: "http.request", operation_name = %self.operation_name,
-            method = %self.method, path = %self.operation_path,
+        let path = &self.operation_name[self.method.len() + 1..];
+        tracing::warn!(target: "http.request", feature = "http",
+            request_id = self.request_id(), client_request_id,
+            trace_id = %trace_context.trace_id,
+            span_id = %trace_context.span_id, operation_name = %self.operation_name,
+            method = %self.method, path = %path,
             status_code = response.status().as_u16(), duration_ms,
             slow_operation_threshold_ms = threshold_ms, "slow API operation");
     }
@@ -148,43 +245,37 @@ pub(crate) fn bounded_operation_path(request: &http::Request<Body>) -> &str {
 }
 
 impl RequestObservation {
+    fn record_metrics(&self, status: http::StatusCode, response_bytes: u64, duration_ms: f64) {
+        let labels = [
+            MetricLabel::new(LABEL_OPERATION, self.operation_name.as_ref()),
+            MetricLabel::new(LABEL_STATUS_CODE, status.as_str()),
+        ];
+        if labels.iter().all(MetricLabel::is_valid) {
+            let metrics = metrics_facade::active_metrics_facade();
+            metrics.increment_counter(HTTP_REQUEST_BYTES_TOTAL_METRIC, &labels, self.request_bytes);
+            metrics.increment_counter(HTTP_RESPONSE_BYTES_TOTAL_METRIC, &labels, response_bytes);
+            metrics.record_histogram(REQUEST_LATENCY_METRIC, &labels, duration_ms);
+        }
+    }
+
     async fn finalize_response(
         &self,
         response: &mut Response,
         cost_collection: RequestCostCollection,
+        elapsed: Duration,
     ) {
-        let status_code = response.status().as_u16();
-        let status_code_label = status_code.to_string();
-        let duration_ms = self.started.elapsed().as_secs_f64() * 1000.0;
-
-        counter!(
-            HTTP_REQUEST_BYTES_TOTAL_METRIC,
-            LABEL_OPERATION => self.operation_name.clone(),
-            LABEL_STATUS_CODE => status_code_label.clone()
-        )
-        .increment(self.request_bytes);
-
+        let duration_ms = elapsed.as_secs_f64() * 1000.0;
         let response_bytes = content_length_or_body_size_hint(response.headers(), response.body());
-        counter!(
-            HTTP_RESPONSE_BYTES_TOTAL_METRIC,
-            LABEL_OPERATION => self.operation_name.clone(),
-            LABEL_STATUS_CODE => status_code_label.clone()
-        )
-        .increment(response_bytes);
-        cost_collection
-            .finalize_response(
-                response,
-                self.request_id.as_deref(),
-                duration_ms,
-                response_bytes,
-            )
-            .await;
-        histogram!(
-            REQUEST_LATENCY_METRIC,
-            LABEL_OPERATION => self.operation_name.clone(),
-            LABEL_STATUS_CODE => status_code_label
-        )
-        .record(self.started.elapsed().as_secs_f64() * 1000.0);
+        self.record_metrics(response.status(), response_bytes, duration_ms);
+
+        if cost_collection.is_enabled() {
+            response
+                .extensions_mut()
+                .insert(crate::http_metrics::ResponseReady(elapsed));
+            cost_collection
+                .finalize_response(response, self.request_id(), duration_ms, response_bytes)
+                .await;
+        }
     }
 }
 
@@ -199,6 +290,7 @@ impl RequestObservation {
         parent_span_id = field::Empty,
         trace_flags = field::Empty,
         request_id = field::Empty,
+        client_request_id = field::Empty,
         operation_name = field::Empty,
         method = field::Empty,
         path = field::Empty,
@@ -210,12 +302,16 @@ impl RequestObservation {
         forwarded_proto = field::Empty,
         response_bytes = field::Empty,
         status_code = field::Empty,
+        duration_ms = field::Empty,
         failure = field::Empty,
         request_bytes = field::Empty
     )
 )]
 fn make_span(request: &http::Request<Body>) -> Span {
-    let trace_context = TraceContext::from_headers(request.headers());
+    let trace_context = request
+        .extensions()
+        .get::<TraceContext>()
+        .expect("the request trace layer attaches its context before creating a span");
     let host = header_value(request.headers(), header::HOST.as_str());
     let user_agent = header_value(request.headers(), header::USER_AGENT.as_str());
     let peer_ip = request
@@ -301,7 +397,11 @@ fn make_span(request: &http::Request<Body>) -> Span {
 
 fn on_response(response: &http::Response<Body>, duration: Duration, span: &Span) {
     span.record("status_code", response.status().as_u16());
-    span.record("duration_ms", duration.as_millis() as u64);
+    let elapsed = response
+        .extensions()
+        .get::<crate::http_metrics::ResponseReady>()
+        .map_or(duration, |ready| ready.0);
+    span.record("duration_ms", elapsed.as_millis() as u64);
 
     if let Ok(bytes) = i64::try_from(content_length_or_body_size_hint(
         response.headers(),
@@ -311,8 +411,7 @@ fn on_response(response: &http::Response<Body>, duration: Duration, span: &Span)
     }
 }
 
-fn on_failure(failure: ServerErrorsFailureClass, duration: Duration, span: &Span) {
-    span.record("duration_ms", duration.as_millis() as u64);
+fn on_failure(failure: ServerErrorsFailureClass, _duration: Duration, span: &Span) {
     span.record("failure", field::display(failure));
 }
 

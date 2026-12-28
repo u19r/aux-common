@@ -192,8 +192,7 @@ fn spawn_counted_http_response(
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let mut request = [0_u8; 1024];
-                    let _ = stream.read(&mut request);
+                    read_http_request(&mut stream);
                     stream
                         .write_all(response.as_bytes())
                         .expect("write counted test response");

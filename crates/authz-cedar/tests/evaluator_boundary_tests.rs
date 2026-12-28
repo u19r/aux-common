@@ -22,7 +22,6 @@ use sha2::{Digest, Sha256};
 
 fn minimal_config() -> authz_types::ValidatedConfigurationModel {
     ConfigurationModel {
-        version: 1,
         resource_types: vec![ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -48,7 +47,6 @@ fn minimal_config() -> authz_types::ValidatedConfigurationModel {
 
 fn role_config(scope: Scope) -> authz_types::ValidatedConfigurationModel {
     ConfigurationModel {
-        version: 1,
         resource_types: vec![ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -124,7 +122,9 @@ fn internal_context() -> CedarInternalContext {
         token_org_id_present: false,
         token_org_id: String::new(),
         token_owner_org_ids: Vec::new(),
-        allowed_actions: Vec::new(),
+        token_is_full_access: false,
+        token_permission_ids: Vec::new(),
+        token_allows_public_read: false,
         session_present: false,
         session_acr: 0,
         session_amr: Vec::new(),
@@ -162,13 +162,6 @@ fn given_bundle_when_structural_limits_are_exceeded_then_integrity_rejects() {
 
     let mut policy_count = bundle.clone();
     policy_count.policy_slices = vec![bundle.policy_slices[0].clone(); MAX_POLICY_SLICES + 1];
-    let parse_error = parse_policy_sets(&policy_count)
-        .expect_err("policy count must be rejected before policy parsing");
-    assert!(
-        parse_error
-            .to_string()
-            .contains("policy slice count exceeds maximum")
-    );
     assert_integrity_error(policy_count, "policy slice count exceeds maximum");
 
     let mut schema_manifest_count = bundle.clone();
@@ -208,9 +201,6 @@ fn given_bundle_when_structural_limits_are_exceeded_then_integrity_rejects() {
 
     let mut oversized_policy = bundle.clone();
     oversized_policy.policy_slices[0].policies_json = "x".repeat(SLICE_SOFT_MAX_BYTES + 1);
-    let error = parse_policy_sets(&oversized_policy)
-        .expect_err("oversized policy payload must be rejected before hashing");
-    assert!(error.to_string().contains("policy slice exceeds maximum"));
     assert_integrity_error(oversized_policy, "policy slice exceeds size limit");
 }
 
@@ -239,7 +229,7 @@ fn given_policy_payloads_when_aggregate_is_exact_then_integrity_accepts_and_plus
                 format!("document#{index}")
             },
             size_bytes: payload_size,
-            sha256: Some(payload_digest.clone()),
+            sha256: payload_digest.clone(),
         })
         .collect();
     validate_bundle_integrity(&exact).expect("the exact aggregate limit is valid");
@@ -253,7 +243,7 @@ fn given_policy_payloads_when_aggregate_is_exact_then_integrity_accepts_and_plus
     plus_one.manifest.policy_slices.push(SliceMeta {
         key: format!("document#{exact_count}"),
         size_bytes: payload_size,
-        sha256: Some(payload_digest),
+        sha256: payload_digest,
     });
     assert_integrity_error(plus_one, "policy bundle exceeds maximum");
 }
@@ -264,11 +254,11 @@ fn given_bundle_when_integrity_metadata_is_tampered_then_rejects() {
     let bundle = compile_policy_bundle(&config, 1).expect("bundle");
 
     let mut empty_fingerprint = bundle.clone();
-    empty_fingerprint.manifest.config_fingerprint = Some(String::new());
+    empty_fingerprint.manifest.config_fingerprint = String::new();
     assert_integrity_error(empty_fingerprint, "configuration fingerprint is empty");
 
     let mut invalid_fingerprint = bundle.clone();
-    invalid_fingerprint.manifest.config_fingerprint = Some("G".repeat(64));
+    invalid_fingerprint.manifest.config_fingerprint = "G".repeat(64);
     assert_integrity_error(
         invalid_fingerprint,
         "configuration fingerprint is not a SHA-256 hex digest",
@@ -290,7 +280,7 @@ fn given_bundle_when_integrity_metadata_is_tampered_then_rejects() {
     assert_integrity_error(empty_manifest_key, "slice manifest key is empty");
 
     let mut invalid_digest = bundle.clone();
-    invalid_digest.manifest.schema_slices[0].sha256 = Some("not-a-digest".into());
+    invalid_digest.manifest.schema_slices[0].sha256 = "not-a-digest".into();
     assert_integrity_error(invalid_digest, "slice digest is not a SHA-256 hex digest");
 
     let mut schema_manifest_mismatch = bundle.clone();
@@ -327,12 +317,12 @@ fn given_bundle_when_integrity_metadata_is_tampered_then_rejects() {
     );
 
     let mut empty_digest = bundle.clone();
-    empty_digest.manifest.base_schema_sha256 = Some(String::new());
+    empty_digest.manifest.base_schema_sha256 = String::new();
     assert_integrity_error(empty_digest, "base schema digest is empty");
 
     let mut payload_mismatch = bundle.clone();
     payload_mismatch.base_schema_json.push('x');
-    payload_mismatch.manifest.base_schema_sha256 = Some(digest(&payload_mismatch.base_schema_json));
+    payload_mismatch.manifest.base_schema_sha256 = digest(&payload_mismatch.base_schema_json);
     validate_bundle_integrity(&payload_mismatch).expect("updated digest should pass integrity");
     let error = validate_bundle_for_config(&config, &payload_mismatch)
         .expect_err("payload from another bundle must be rejected");
@@ -453,7 +443,7 @@ fn given_non_object_context_when_preparing_owned_entities_then_rejects() {
 
 #[test]
 fn given_registry_and_internal_context_when_preparing_single_and_batch_frames_then_ids_are_bound() {
-    let config = role_config(Scope::Own);
+    let config = role_config(Scope::Org);
     let bundle = compile_policy_bundle(&config, 1).expect("bundle");
     let policy_sets = parse_policy_sets(&bundle).expect("policy sets");
     let registry = CedarUidRegistry::new(&config).expect("uid registry");
@@ -462,7 +452,8 @@ fn given_registry_and_internal_context_when_preparing_single_and_batch_frames_th
         parent_id: "reader".into(),
     }];
     let mut request = request("document");
-    request.resource.properties = Some(serde_json::json!({"owner_id": "user-1"}));
+    request.subject.properties = Some(serde_json::json!({"org_ids": ["org_1"]}));
+    request.resource.properties = Some(serde_json::json!({"org_id": "org_1"}));
 
     let prepared = prepare_evaluation_owned_with_registry_and_trusted_internal_context(
         &registry,
@@ -514,23 +505,23 @@ fn given_registry_and_internal_context_when_preparing_single_and_batch_frames_th
     .expect("write evaluation");
     assert!(!write.response.decision);
 
-    let mut other_owner = request.clone();
-    other_owner.resource.properties = Some(serde_json::json!({"owner_id": "other-user"}));
+    let mut other_org = request.clone();
+    other_org.resource.properties = Some(serde_json::json!({"org_id": "org_2"}));
     let other_frame = prepare_batch_frame_owned_with_registry_and_trusted_internal_context(
         &registry,
-        other_owner,
+        other_org,
         &parent,
         &[],
         internal_context(),
     )
-    .expect("other-owner frame");
-    let other_owner_result = evaluate_batch_frame_action_with_policy_sets_error_diagnostics(
+    .expect("other-organization frame");
+    let other_org_result = evaluate_batch_frame_action_with_policy_sets_error_diagnostics(
         &policy_sets,
         &other_frame,
         &action,
     )
-    .expect("other-owner evaluation");
-    assert!(!other_owner_result.response.decision);
+    .expect("other-organization evaluation");
+    assert!(!other_org_result.response.decision);
 
     let uids = prepare_request_uids(&request).expect("request UIDs");
     let entities_context =

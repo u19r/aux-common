@@ -10,7 +10,7 @@ description = "Storage-free OAuth DPoP proof and presenter validation"
 
 [features]
 test-support = ["dep:p256"]
-docs = ["dep:utoipa"]
+openapi = ["dep:utoipa"]
 
 [dependencies]
 base64 = { workspace = true }

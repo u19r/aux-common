@@ -4,6 +4,7 @@ use super::{Discovery, budget::DiscoveryBudget, queue_selected};
 use crate::{
     budget::{DriveRequest, DriveStopReason, OperationBudget},
     codec::{KeyCodec, KeyTag, ValueTag, decode_job_record},
+    drive::candidate::Candidate,
     engine::JobSystem,
     error::{JobResult, JobSystemError},
     ids::{JobId, QueueName},
@@ -245,47 +246,35 @@ impl<S: JobStore> RecordCandidateContext<'_, S> {
                 within_budget = false;
                 break;
             }
-            match route {
-                DiscoveryRoute::Due(route) => {
-                    record_due_candidate(self.discovery, route, encoded, self.now, self.system);
-                }
+            let candidate = match route {
+                DiscoveryRoute::Due(route) => due_candidate(self.system, route, encoded),
                 DiscoveryRoute::Lease(route) => {
-                    record_lease_candidate(
-                        self.discovery,
-                        self.request,
-                        route,
-                        encoded,
-                        self.now,
-                        self.system,
-                    );
+                    lease_candidate(self.system, self.request, route, encoded)
                 }
+            };
+            if let Some(candidate) = candidate {
+                self.discovery
+                    .admit(self.system, self.request, candidate, self.now);
             }
         }
         within_budget
     }
 }
 
-fn record_due_candidate<S: JobStore>(
-    discovery: &mut Discovery,
+fn due_candidate<S: JobStore>(
+    system: &JobSystem<S>,
     route: &DueDiscoveryEntry,
     encoded: Option<Bytes>,
-    now: Timestamp,
-    system: &JobSystem<S>,
-) {
-    let Some((record, encoded)) = decode_due_candidate(system, route, encoded) else {
-        return;
-    };
-    discovery.record(
-        super::super::candidate::Candidate {
-            record,
-            encoded,
-            key: route.entry.key.clone(),
-            value: route.entry.value.clone(),
-            when: route.when,
-            route_is_due: true,
-        },
-        now,
-    );
+) -> Option<Candidate> {
+    let (record, encoded) = decode_due_candidate(system, route, encoded)?;
+    Some(Candidate {
+        record,
+        encoded,
+        key: route.entry.key.clone(),
+        value: route.entry.value.clone(),
+        when: route.when,
+        route_is_due: true,
+    })
 }
 
 fn decode_due_candidate<S: JobStore>(
@@ -315,30 +304,22 @@ fn decode_due_candidate<S: JobStore>(
         .then_some((record, encoded))
 }
 
-fn record_lease_candidate<S: JobStore>(
-    discovery: &mut Discovery,
+fn lease_candidate<S: JobStore>(
+    system: &JobSystem<S>,
     request: &DriveRequest,
     route: &LeaseDiscoveryEntry,
     encoded: Option<Bytes>,
-    now: Timestamp,
-    system: &JobSystem<S>,
-) {
-    let Some((record, encoded, lease_expires_at)) =
-        decode_lease_candidate(system, request, route, encoded)
-    else {
-        return;
-    };
-    discovery.record(
-        super::super::candidate::Candidate {
-            record,
-            encoded,
-            key: route.entry.key.clone(),
-            value: route.entry.value.clone(),
-            when: lease_expires_at,
-            route_is_due: false,
-        },
-        now,
-    );
+) -> Option<Candidate> {
+    let (record, encoded, lease_expires_at) =
+        decode_lease_candidate(system, request, route, encoded)?;
+    Some(Candidate {
+        record,
+        encoded,
+        key: route.entry.key.clone(),
+        value: route.entry.value.clone(),
+        when: lease_expires_at,
+        route_is_due: false,
+    })
 }
 
 fn decode_lease_candidate<S: JobStore>(

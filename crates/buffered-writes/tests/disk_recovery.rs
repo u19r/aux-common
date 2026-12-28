@@ -351,11 +351,11 @@ async fn given_completed_admission_when_compacted_and_reopened_then_preserve_ded
 }
 
 #[test]
-fn given_previous_journal_version_when_opened_then_reject_without_rewriting_data() {
+fn given_unknown_journal_version_when_opened_then_reject_without_rewriting_data() {
     let directory = JournalDirectory::new();
     std::fs::create_dir_all(&directory.0).unwrap();
     let journal = directory.0.join("journal.bin");
-    for version in [3_u16, 4, 5, 6, 7] {
+    for version in [0_u16, 2, u16::MAX] {
         let previous = [b"AUXBWJ01".as_slice(), &version.to_le_bytes()].concat();
         std::fs::write(&journal, &previous).unwrap();
         assert!(matches!(

@@ -76,6 +76,27 @@ fn access_token_claims_round_trip_preserves_trusted_profile_reference() {
 }
 
 #[test]
+fn given_a_malformed_profile_reference_when_the_token_is_read_then_it_is_never_absent() {
+    let valid = serde_json::to_value(access_token_claims()).expect("claims serialize");
+    let absent: OAuthAccessTokenClaims =
+        serde_json::from_value(valid.clone()).expect("claims deserialize");
+    assert_eq!(absent.access_profile_session_reference, None);
+
+    for reference in [
+        Value::Null,
+        json!("reader"),
+        json!({"profile_key": "reader"}),
+    ] {
+        let mut encoded = valid.clone();
+        encoded["access_profile_session_reference"] = reference.clone();
+        assert!(
+            serde_json::from_value::<OAuthAccessTokenClaims>(encoded).is_err(),
+            "{reference}"
+        );
+    }
+}
+
+#[test]
 fn access_token_claims_round_trip_preserves_custom_json_and_scope_wire_format() {
     let claims = access_token_claims();
 
@@ -111,6 +132,10 @@ fn org_claim_round_trips_as_org_id_and_is_absent_without_an_org() {
 #[test]
 fn given_structural_or_removed_claim_names_when_used_as_custom_claims_then_rejected() {
     for name in [
+        "sub",
+        "acr",
+        "amr",
+        "auth_time",
         "org_id",
         "access_profile_session_reference",
         "permission_set_id",
@@ -123,6 +148,7 @@ fn given_structural_or_removed_claim_names_when_used_as_custom_claims_then_rejec
             )])),
             Err(ClaimBoundsError::ProtectedClaim(name.to_string()))
         );
+        assert!(serde_json::from_value::<CustomClaims>(json!({ name: "removed" })).is_err());
     }
 }
 

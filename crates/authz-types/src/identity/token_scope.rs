@@ -5,8 +5,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
-use utoipa::ToSchema;
+use serde::{Deserialize, Serialize};
+
+mod decode;
+pub use decode::StoredTokenScope;
 
 use super::constants::{
     MAX_SCOPE_KEY_BYTES, MAX_SCOPE_MAP_ENTRIES, MAX_SCOPE_STRINGS, MAX_SCOPE_TEXT_BYTES,
@@ -14,21 +16,22 @@ use super::constants::{
 };
 
 /// Defines how an API token restricts the user's permissions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-#[schema(example = json!({
-    "scope_type": "scope_strings",
-    "scope_strings": ["doc:read", "doc:write"],
-    "fine_grained": null,
-    "org_id": null
-}))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(example = json!({
+        "scope_type": "scope_strings",
+        "scope_strings": ["doc:read", "doc:write"],
+        "fine_grained": null,
+        "org_id": null
+    })))]
 pub struct TokenScopeConfig {
     /// Scoping model used by the token.
     #[serde(rename = "scope_type", default)]
-    #[schema(
-        value_type = String,
-        default = "full_access",
-        example = "scope_strings"
-    )]
+    #[cfg_attr(feature = "openapi", schema(
+            value_type = String,
+            default = "full_access",
+            example = "scope_strings"
+        ))]
     scope_type: TokenScopeType,
 
     /// OAuth-style scope strings (coarse-grained scopes).
@@ -37,7 +40,7 @@ pub struct TokenScopeConfig {
         default,
         skip_serializing_if = "Vec::is_empty"
     )]
-    #[schema(max_items = 200, example = json!(["doc:read", "doc:write"]))]
+    #[cfg_attr(feature = "openapi", schema(max_items = 200, example = json!(["doc:read", "doc:write"])))]
     scope_strings: Vec<String>,
 
     /// Fine-grained per-resource permissions.
@@ -46,12 +49,15 @@ pub struct TokenScopeConfig {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    #[schema(nullable = true)]
+    #[cfg_attr(feature = "openapi", schema(nullable = true))]
     fine_grained: Option<FineGrainedScopes>,
 
     /// Optional organization binding for the token (org-scoped tokens).
     #[serde(rename = "org_id", default, skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = true, min_length = 1, max_length = 58, example = "org_123")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(nullable = true, min_length = 1, max_length = 58, example = "org_123")
+    )]
     org_id: Option<String>,
 
     /// Permission ids resolved from `scope_strings` when an API key is
@@ -64,50 +70,8 @@ pub struct TokenScopeConfig {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    #[schema(nullable = true, max_items = 500)]
+    #[cfg_attr(feature = "openapi", schema(nullable = true, max_items = 500))]
     resolved_permissions: Option<Vec<String>>,
-}
-
-impl<'de> Deserialize<'de> for TokenScopeConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct WireTokenScopeConfig {
-            #[serde(default)]
-            scope_type: Option<TokenScopeType>,
-            #[serde(default, deserialize_with = "deserialize_scope_strings")]
-            scope_strings: Vec<String>,
-            #[serde(default)]
-            fine_grained: Option<FineGrainedScopes>,
-            #[serde(default, deserialize_with = "deserialize_bounded_optional_identifier")]
-            org_id: Option<String>,
-            #[serde(default, deserialize_with = "deserialize_resolved_permissions")]
-            resolved_permissions: Option<Vec<String>>,
-        }
-
-        let wire = WireTokenScopeConfig::deserialize(deserializer)?;
-        let scope_type = match wire.scope_type {
-            Some(scope_type) => scope_type,
-            None if !wire.scope_strings.is_empty()
-                || wire.fine_grained.is_some()
-                || wire.resolved_permissions.is_some() =>
-            {
-                return Err(D::Error::custom(
-                    "scope_type is required when restricted scope fields are present",
-                ));
-            }
-            None => TokenScopeType::FullAccess,
-        };
-        Self::try_from_parts(
-            scope_type,
-            wire.scope_strings,
-            wire.fine_grained,
-            wire.org_id,
-            wire.resolved_permissions,
-        )
-        .map_err(D::Error::custom)
-    }
 }
 
 impl Default for TokenScopeConfig {
@@ -123,6 +87,20 @@ impl Default for TokenScopeConfig {
 }
 
 impl TokenScopeConfig {
+    /// Order the lists used in canonical application fingerprints in place.
+    pub fn sort_permissions(&mut self) {
+        self.scope_strings.sort_unstable();
+        if let Some(permissions) = &mut self.resolved_permissions {
+            permissions.sort_unstable();
+        }
+        if let Some(fine) = &mut self.fine_grained {
+            fine.selected_resources.sort_unstable();
+            for permissions in fine.resource_permissions.values_mut().chain(fine.org_permissions.values_mut()) {
+                permissions.sort_unstable();
+            }
+        }
+    }
+
     /// Create an unrestricted token scope (default behavior).
     pub fn full_access() -> Self {
         Self::default()
@@ -193,6 +171,15 @@ impl TokenScopeConfig {
     #[must_use]
     pub fn resolved_permissions(&self) -> Option<&[String]> {
         self.resolved_permissions.as_deref()
+    }
+
+    /// Whether the token admits every permission in every organization: a
+    /// `full_access` scope with no organization. Local evaluation is full
+    /// trust, so only such a token may read a tenant's whole policy and its
+    /// evaluation data (AZ-16, D-124).
+    #[must_use]
+    pub fn is_unrestricted(&self) -> bool {
+        self.scope_type == TokenScopeType::FullAccess && self.org_id.is_none()
     }
 
     fn try_from_parts(
@@ -400,7 +387,8 @@ fn validate_permission_map(
 }
 
 /// Scoping model used by a token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TokenScopeType {
     /// No additional restriction; token inherits all user permissions.
@@ -415,22 +403,29 @@ pub enum TokenScopeType {
 }
 
 /// Fine-grained permission allow-lists per resource type.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
-#[schema(example = json!({
-    "resource_selection": "selected",
-    "selected_resources": ["doc_1", "doc_2"],
-    "resource_permissions": { "document": ["doc:read"] },
-    "org_permissions": { "org_123": ["org:manage"] }
-}))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(example = json!({
+        "resource_selection": "selected",
+        "selected_resources": ["doc_1", "doc_2"],
+        "resource_permissions": { "document": ["doc:read"] },
+        "org_permissions": { "org_123": ["org:manage"] }
+    })))]
 pub struct FineGrainedScopes {
     /// Which resources the token can access.
     #[serde(default)]
-    #[schema(value_type = String, default = "all", example = "selected")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, default = "all", example = "selected"))]
     pub resource_selection: ResourceSelection,
 
     /// Explicit resource identifiers when `resource_selection` is `Selected`.
+    ///
+    /// An entry `"{type}:{id}"` whose `type` is a `resource_permissions` key
+    /// selects only resource `id` of that type. Any other entry is a bare
+    /// resource id and selects only when `resource_permissions` has exactly one
+    /// key. A resource whose id itself starts with `"{type}:"` is therefore
+    /// selected as `"{type}:{type}:{id}"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schema(max_items = 1000, example = json!(["doc_1", "doc_2"]))]
+    #[cfg_attr(feature = "openapi", schema(max_items = 1000, example = json!(["doc_1", "doc_2"])))]
     pub selected_resources: Vec<String>,
 
     /// Allowed permission ids per resource type identifier.
@@ -443,7 +438,7 @@ pub struct FineGrainedScopes {
     /// Example:
     /// `{"repo": ["repo:read", "repo:write"]}`
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    #[schema(example = json!({ "document": ["doc:read", "doc:write"] }))]
+    #[cfg_attr(feature = "openapi", schema(example = json!({ "document": ["doc:read", "doc:write"] })))]
     pub resource_permissions: HashMap<String, Vec<String>>,
 
     /// Optional org-level allowed permission ids keyed by target organization.
@@ -452,225 +447,48 @@ pub struct FineGrainedScopes {
     /// `organization` resource type. A missing target entry is restrictive;
     /// it must not be interpreted as an unrestricted token.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    #[schema(example = json!({ "org_123": ["org:manage"] }))]
+    #[cfg_attr(feature = "openapi", schema(example = json!({ "org_123": ["org:manage"] })))]
     pub org_permissions: HashMap<String, Vec<String>>,
 }
 
-impl<'de> Deserialize<'de> for FineGrainedScopes {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct WireFineGrainedScopes {
-            #[serde(default)]
-            resource_selection: ResourceSelection,
-            #[serde(default, deserialize_with = "deserialize_selected_resources")]
-            selected_resources: Vec<String>,
-            #[serde(default, deserialize_with = "deserialize_resource_permissions")]
-            resource_permissions: HashMap<String, Vec<String>>,
-            #[serde(default, deserialize_with = "deserialize_org_permissions")]
-            org_permissions: HashMap<String, Vec<String>>,
-        }
-
-        let wire = WireFineGrainedScopes::deserialize(deserializer)?;
-        match wire.resource_selection {
-            ResourceSelection::All if !wire.selected_resources.is_empty() => {
-                return Err(D::Error::custom(
-                    "resource_selection=all cannot include selected_resources",
-                ));
+impl FineGrainedScopes {
+    /// Resource ids of `resource_type` that `selected_resources` selects.
+    ///
+    /// This is the single owner of the typed-or-bare entry rule documented on
+    /// `selected_resources`, so the permission check and the Cedar resource
+    /// filter cannot read one entry as two different resources.
+    pub fn selected_ids_for<'a>(
+        &'a self,
+        resource_type: &'a str,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        let is_single_bucket = self.resource_permissions.len() == 1
+            && self.resource_permissions.contains_key(resource_type);
+        self.selected_resources.iter().filter_map(move |selected| {
+            match self.parse_typed_selection(selected) {
+                Some((bucket, id)) => (bucket == resource_type && !id.is_empty()).then_some(id),
+                None => is_single_bucket.then_some(selected.as_str()),
             }
-            ResourceSelection::Selected if wire.selected_resources.is_empty() => {
-                return Err(D::Error::custom(
-                    "resource_selection=selected requires selected_resources",
-                ));
-            }
-            _ => {}
-        }
-        Ok(Self {
-            resource_selection: wire.resource_selection,
-            selected_resources: wire.selected_resources,
-            resource_permissions: wire.resource_permissions,
-            org_permissions: wire.org_permissions,
         })
     }
-}
 
-struct BoundedStringVec<const MAX_ITEMS: usize, const MAX_BYTES: usize>(Vec<String>);
-
-impl<'de, const MAX_ITEMS: usize, const MAX_BYTES: usize> Deserialize<'de>
-    for BoundedStringVec<MAX_ITEMS, MAX_BYTES>
-{
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
-        struct Visitor<const MAX_ITEMS: usize, const MAX_BYTES: usize>;
-
-        impl<'de, const MAX_ITEMS: usize, const MAX_BYTES: usize> serde::de::Visitor<'de>
-            for Visitor<MAX_ITEMS, MAX_BYTES>
-        {
-            type Value = BoundedStringVec<MAX_ITEMS, MAX_BYTES>;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a bounded string sequence")
-            }
-
-            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-            where A: serde::de::SeqAccess<'de> {
-                let mut values = Vec::new();
-                while values.len() < MAX_ITEMS {
-                    let Some(value) = sequence.next_element::<String>()? else {
-                        return Ok(BoundedStringVec(values));
-                    };
-                    if value.is_empty() || value.len() > MAX_BYTES {
-                        return Err(serde::de::Error::custom(format!(
-                            "string entries must be 1..={MAX_BYTES} bytes"
-                        )));
-                    }
-                    values.push(value);
-                }
-
-                if sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                    return Err(serde::de::Error::custom(format!(
-                        "sequence exceeds maximum of {MAX_ITEMS} entries"
-                    )));
-                }
-                Ok(BoundedStringVec(values))
-            }
-        }
-
-        deserializer.deserialize_seq(Visitor::<MAX_ITEMS, MAX_BYTES>)
+    /// Splits `"{bucket}:{id}"` for a `resource_permissions` bucket; the
+    /// longest matching bucket wins so the split does not depend on map order.
+    fn parse_typed_selection<'a>(&'a self, selected: &'a str) -> Option<(&'a str, &'a str)> {
+        self.resource_permissions
+            .keys()
+            .filter_map(|bucket| {
+                selected
+                    .strip_prefix(bucket.as_str())?
+                    .strip_prefix(':')
+                    .map(|id| (bucket.as_str(), id))
+            })
+            .max_by_key(|(bucket, _)| bucket.len())
     }
-}
-
-struct BoundedStringMap<
-    const MAX_ENTRIES: usize,
-    const MAX_VALUES: usize,
-    const MAX_KEY_BYTES: usize,
-    const MAX_VALUE_BYTES: usize,
->(HashMap<String, Vec<String>>);
-
-impl<
-    'de,
-    const MAX_ENTRIES: usize,
-    const MAX_VALUES: usize,
-    const MAX_KEY_BYTES: usize,
-    const MAX_VALUE_BYTES: usize,
-> Deserialize<'de> for BoundedStringMap<MAX_ENTRIES, MAX_VALUES, MAX_KEY_BYTES, MAX_VALUE_BYTES>
-{
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
-        struct Visitor<
-            const MAX_ENTRIES: usize,
-            const MAX_VALUES: usize,
-            const MAX_KEY_BYTES: usize,
-            const MAX_VALUE_BYTES: usize,
-        >;
-
-        impl<
-            'de,
-            const MAX_ENTRIES: usize,
-            const MAX_VALUES: usize,
-            const MAX_KEY_BYTES: usize,
-            const MAX_VALUE_BYTES: usize,
-        > serde::de::Visitor<'de>
-            for Visitor<MAX_ENTRIES, MAX_VALUES, MAX_KEY_BYTES, MAX_VALUE_BYTES>
-        {
-            type Value = BoundedStringMap<MAX_ENTRIES, MAX_VALUES, MAX_KEY_BYTES, MAX_VALUE_BYTES>;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a bounded string map")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where A: serde::de::MapAccess<'de> {
-                let mut values = HashMap::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    if values.len() >= MAX_ENTRIES {
-                        return Err(serde::de::Error::custom(format!(
-                            "map exceeds maximum of {MAX_ENTRIES} entries"
-                        )));
-                    }
-                    if key.is_empty() || key.len() > MAX_KEY_BYTES {
-                        return Err(serde::de::Error::custom(format!(
-                            "map keys must be 1..={MAX_KEY_BYTES} bytes"
-                        )));
-                    }
-                    let BoundedStringVec(entry_values) =
-                        map.next_value::<BoundedStringVec<MAX_VALUES, MAX_VALUE_BYTES>>()?;
-                    if values.insert(key, entry_values).is_some() {
-                        return Err(serde::de::Error::custom(
-                            "permission maps must not contain duplicate keys",
-                        ));
-                    }
-                }
-                Ok(BoundedStringMap(values))
-            }
-        }
-
-        deserializer
-            .deserialize_map(Visitor::<MAX_ENTRIES, MAX_VALUES, MAX_KEY_BYTES, MAX_VALUE_BYTES>)
-    }
-}
-
-fn deserialize_scope_strings<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where D: Deserializer<'de> {
-    Ok(BoundedStringVec::<MAX_SCOPE_STRINGS, MAX_SCOPE_TEXT_BYTES>::deserialize(deserializer)?.0)
-}
-
-fn deserialize_resolved_permissions<'de, D>(
-    deserializer: D,
-) -> Result<Option<Vec<String>>, D::Error>
-where D: Deserializer<'de> {
-    let value = Option::<BoundedStringVec<MAX_SCOPE_VALUES, MAX_SCOPE_TEXT_BYTES>>::deserialize(
-        deserializer,
-    )?;
-    Ok(value.map(|permissions| permissions.0))
-}
-
-fn deserialize_selected_resources<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where D: Deserializer<'de> {
-    Ok(
-        BoundedStringVec::<MAX_SELECTED_RESOURCES, MAX_SCOPE_KEY_BYTES>::deserialize(deserializer)?
-            .0,
-    )
-}
-
-fn deserialize_resource_permissions<'de, D>(
-    deserializer: D,
-) -> Result<HashMap<String, Vec<String>>, D::Error>
-where D: Deserializer<'de> {
-    Ok(BoundedStringMap::<
-        MAX_SCOPE_MAP_ENTRIES,
-        MAX_SCOPE_VALUES,
-        MAX_SCOPE_KEY_BYTES,
-        MAX_SCOPE_TEXT_BYTES,
-    >::deserialize(deserializer)?
-    .0)
-}
-
-fn deserialize_org_permissions<'de, D>(
-    deserializer: D,
-) -> Result<HashMap<String, Vec<String>>, D::Error>
-where D: Deserializer<'de> {
-    deserialize_resource_permissions(deserializer)
-}
-
-fn deserialize_bounded_optional_identifier<'de, D>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error>
-where D: Deserializer<'de> {
-    let value = Option::<String>::deserialize(deserializer)?;
-    if let Some(value) = &value
-        && (value.is_empty() || value.len() > MAX_SCOPE_KEY_BYTES)
-    {
-        return Err(D::Error::custom(format!(
-            "identifiers must be 1..={MAX_SCOPE_KEY_BYTES} bytes"
-        )));
-    }
-    Ok(value)
 }
 
 /// Resource selection strategy for fine-grained tokens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceSelection {
     /// All resources the user can access.

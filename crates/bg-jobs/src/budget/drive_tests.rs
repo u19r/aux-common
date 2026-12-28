@@ -67,7 +67,7 @@ fn given_machine_sized_store_limits_when_discovering_then_range_requests_stay_li
             .expect("maximum payload bytes are non-zero"),
         max_completion_details: 0,
         max_store_operations: one(5),
-        stop_claiming_at: MonotonicDeadline::ZERO,
+        stop_claiming_at: MonotonicDeadline::from_nanos(1),
         finish_by: MonotonicDeadline::from_nanos(u64::MAX),
     })
     .expect("bounded request is valid");
@@ -104,7 +104,7 @@ fn given_empty_discovery_when_driving_then_idle_selection_is_attempted_once() {
     let mut input = request_input(
         one(1),
         0,
-        MonotonicDeadline::ZERO,
+        MonotonicDeadline::from_nanos(1),
         MonotonicDeadline::from_nanos(u64::MAX),
     );
     input.max_store_operations = one(5);
@@ -148,7 +148,7 @@ fn given_many_records_and_a_machine_sized_value_limit_when_discovering_then_get_
             .expect("maximum payload bytes are non-zero"),
         max_completion_details: 0,
         max_store_operations: one(7),
-        stop_claiming_at: MonotonicDeadline::ZERO,
+        stop_claiming_at: MonotonicDeadline::from_nanos(1),
         finish_by: MonotonicDeadline::from_nanos(u64::MAX),
     })
     .expect("bounded request is valid");
@@ -697,11 +697,11 @@ fn given_two_drives_at_the_same_owner_version_when_one_reservation_conflicts_the
 }
 
 #[test]
-fn given_out_of_order_capacity_and_completion_when_drive_applies_results_then_buffered_completion_is_applied()
+fn given_a_deadline_before_a_completion_when_drive_applies_results_then_the_completion_is_applied()
  {
     let report = crate::drive::apply_buffered_results_for_test();
 
-    assert_eq!(report.counts.capacity_deferrals, 1);
+    assert_eq!(report.stop_reason, DriveStopReason::Deadline);
     assert_eq!(report.counts.succeeded, 1);
     assert_eq!(report.completions.len(), 1);
 }
@@ -1996,6 +1996,11 @@ impl JobStore for ReservationBarrierStore {
             let attempt = self.reservation_commits.fetch_add(1, Ordering::SeqCst);
             if attempt < 2 {
                 self.reservation_barrier.wait();
+                let outcome = self.inner.transact(transaction).await;
+                // Let both initial writes finish before the loser reads the
+                // winning version or the winner reuses its journal slot.
+                self.reservation_barrier.wait();
+                return outcome;
             }
         }
         self.inner.transact(transaction).await

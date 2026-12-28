@@ -21,10 +21,19 @@ pub(super) fn prepare_claim_record<S: JobStore>(
 ) -> JobResult<JobRecordV1, S::Error> {
     if record.scheduled_at > now
         || record.expires_at.is_some_and(|expiry| expiry <= now)
-        || record.retention_deadline <= now
         || !claimable(&record, now)
     {
         return Err(JobSystemError::LeaseConflict);
+    }
+
+    if record.retention_deadline <= now {
+        if !system.can_resume_resident_schedule(&record)? {
+            return Err(JobSystemError::LeaseConflict);
+        }
+        // An idle registered controller has no failed attempt to exhaust.
+        // Renew its age window in the same checked claim that starts attempt
+        // one, preserving its schedule and checkpoint after an outage.
+        record.retention_deadline = now.checked_add(record.policy.retry_policy.maximum_age())?;
     }
 
     let (attempts, fence, token, expires_at) =

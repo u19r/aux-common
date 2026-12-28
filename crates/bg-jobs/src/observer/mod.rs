@@ -5,5 +5,6 @@ mod events;
 mod events_tests;
 
 pub use events::{
-    AttemptBucket, JobEvent, JobObserver, NoopObserver, SafeJobErrorEvent, SafeJobErrorKind,
+    AttemptBucket, ControllerRestarts, HandlerCut, JobEvent, JobObserver, NoopObserver, SafeJobErrorEvent,
+    SafeJobErrorKind, UnservedJobs,
 };

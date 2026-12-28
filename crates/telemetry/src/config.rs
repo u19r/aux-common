@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use crate::constants::{
     DEFAULT_LOG_DESTINATION, DEFAULT_LOG_FILTER, DEFAULT_METRICS_PATH,
@@ -206,13 +206,16 @@ impl RootSpanPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlowOperationThresholds {
     pub default: u64,
-    pub overrides: BTreeMap<String, u64>,
+    pub overrides: Arc<BTreeMap<String, u64>>,
 }
 
 impl SlowOperationThresholds {
     #[must_use]
     pub fn new(default: u64, overrides: BTreeMap<String, u64>) -> Self {
-        Self { default, overrides }
+        Self {
+            default,
+            overrides: Arc::new(overrides),
+        }
     }
 
     #[must_use]

@@ -1,14 +1,9 @@
 use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
-use base64::{
-    Engine as _,
-    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
-};
 use sha2::{Digest as _, Sha256};
-use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::{
     SamlError,
-    crypto::constants::{MAX_CERTIFICATE_INPUT_BYTES, MAX_PUBLIC_KEY_BYTES, MAX_SIGNATURE_BYTES},
+    crypto::constants::{MAX_PUBLIC_KEY_BYTES, MAX_SIGNATURE_BYTES},
 };
 
 /// DER-encoded subject-public-key bytes parsed from a certificate.
@@ -77,6 +72,14 @@ impl TryFrom<&str> for SignatureAlgorithm {
     type Error = SamlError;
 
     fn try_from(uri: &str) -> Result<Self, Self::Error> {
+        uri.parse()
+    }
+}
+
+impl std::str::FromStr for SignatureAlgorithm {
+    type Err = SamlError;
+
+    fn from_str(uri: &str) -> Result<Self, Self::Err> {
         (uri == Self::RSA_SHA256_URI)
             .then_some(Self::RsaSha256)
             .ok_or(SamlError::UnsupportedAlgorithm)
@@ -103,6 +106,14 @@ impl TryFrom<&str> for DigestAlgorithm {
     type Error = SamlError;
 
     fn try_from(uri: &str) -> Result<Self, Self::Error> {
+        uri.parse()
+    }
+}
+
+impl std::str::FromStr for DigestAlgorithm {
+    type Err = SamlError;
+
+    fn from_str(uri: &str) -> Result<Self, Self::Err> {
         (uri == Self::SHA256_URI)
             .then_some(Self::Sha256)
             .ok_or(SamlError::UnsupportedAlgorithm)
@@ -147,38 +158,16 @@ impl TryFrom<&str> for UnverifiedPublicKeyDer {
     type Error = SamlError;
 
     fn try_from(input: &str) -> Result<Self, Self::Error> {
-        if input.len() > MAX_CERTIFICATE_INPUT_BYTES {
-            return Err(SamlError::InvalidCertificate);
-        }
-        let bytes = if input.trim().contains("BEGIN CERTIFICATE") {
-            let pem_text = input.trim();
-            let pems = pem::parse_many(pem_text).map_err(|_| SamlError::InvalidCertificate)?;
-            if pems.len() != 1 || !pem_text.ends_with("-----END CERTIFICATE-----") {
-                return Err(SamlError::InvalidCertificate);
-            }
-            let pem = pems
-                .into_iter()
-                .next()
-                .ok_or(SamlError::InvalidCertificate)?;
-            if pem.tag() != "CERTIFICATE" {
-                return Err(SamlError::InvalidCertificate);
-            }
-            pem.into_contents()
-        } else {
-            let normalized = input.split_whitespace().collect::<String>();
-            STANDARD
-                .decode(&normalized)
-                .or_else(|_| STANDARD_NO_PAD.decode(&normalized))
-                .map_err(|_| SamlError::InvalidCertificate)?
-        };
-        if bytes.is_empty() || bytes.len() > 64 * 1024 {
-            return Err(SamlError::InvalidCertificate);
-        }
-        let (remainder, certificate) =
-            X509Certificate::from_der(&bytes).map_err(|_| SamlError::InvalidCertificate)?;
-        if !remainder.is_empty() {
-            return Err(SamlError::InvalidCertificate);
-        }
+        input.parse()
+    }
+}
+
+impl std::str::FromStr for UnverifiedPublicKeyDer {
+    type Err = SamlError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let bytes = crate::CertificateDer::decode(input)?;
+        let certificate = crate::CertificateDer::parse_der(&bytes)?;
         Ok(Self(certificate.tbs_certificate.subject_pki.raw.to_vec()))
     }
 }

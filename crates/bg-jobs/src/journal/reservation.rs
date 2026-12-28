@@ -25,7 +25,7 @@ impl<S: JobStore> JobSystem<S> {
                 .map_err(JobSystemError::Store);
         }
         let token = LeaseToken::generate().map_err(|_| JobSystemError::EntropyUnavailable)?;
-        let _active = self.journal.register(token)?;
+        let active = self.journal.register(token)?;
         let start = self
             .journal
             .next_slot
@@ -39,9 +39,12 @@ impl<S: JobStore> JobSystem<S> {
                 continue;
             };
             if let Some(prepared) = self.accept_commit(&slot, &transaction, token).await? {
-                return self.resume_commit(prepared, Some(transaction)).await;
+                let outcome = self.resume_commit(prepared, Some(transaction)).await?;
+                active.settled();
+                return Ok(outcome);
             }
         }
+        active.settled();
         Err(StoreContractError::CommitCapacity.into())
     }
 

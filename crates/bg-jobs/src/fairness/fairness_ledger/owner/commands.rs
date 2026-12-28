@@ -324,9 +324,6 @@ impl FairDispatchOwner {
             | FairCandidateState::DeadLettered
             | FairCandidateState::Cancelled => return false,
         }
-        if record.candidate.block.is_some() {
-            return false;
-        }
         let scope = record.candidate.scope.clone();
         let Some(record) = self.ledger.candidates.get_mut(&job_id) else {
             return false;
@@ -389,6 +386,10 @@ impl FairDispatchOwner {
 
     pub(crate) fn defer_candidate(&mut self, job_id: JobId, scheduled_at: Timestamp) {
         self.ledger.defer_candidate(job_id, scheduled_at);
+    }
+
+    pub(crate) fn set_max_low_volume_service(&mut self, units: std::num::NonZeroU32) {
+        self.ledger.budget.max_low_volume_service = units;
     }
 
     pub(crate) fn reconcile_leased_candidate(

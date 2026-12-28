@@ -2,21 +2,25 @@ use std::{collections::HashMap, str::FromStr};
 
 use authz_types::{
     ActionDefinition, ConfigurationModel, Permission, PermissionActionRef, PermissionId,
-    ResourceType, Role, RolePermission, Scope,
+    ResourceType, Role, RolePermission, Scope, StepUpConfig, StepUpRule,
 };
 use cedar_policy::{EntityUid, Policy, PolicyId, PolicySet, SlotId, Template};
+use sha2::{Digest, Sha256};
 
 use crate::{
-    CompiledBundle, MAX_SCHEMA_SLICES, SLICE_SOFT_MAX_BYTES, SchemaSlice, compile_policy_bundle,
-    parse_policy_sets, validate_bundle_integrity,
+    BUNDLE_GENERATOR_VERSION, BUNDLE_POLICY_MAX_BYTES, CompiledBundle, MAX_SCHEMA_SLICES,
+    SLICE_SOFT_MAX_BYTES, SchemaSlice,
+    bundle::{
+        bundle_compiler::fingerprint_for_generator, document_model, document_permission, role,
+        validate_policy_set,
+    },
+    compile_policy_bundle, compile_policy_sets, configuration_fingerprint,
+    constants::GENERATED_POLICY_MAX_DEREF_LEVEL,
+    parse_policy_sets, parse_policy_sets_for_config, validate_bundle_integrity,
 };
 
 #[test]
 fn validation_given_unknown_action_then_rejects_policy_set() {
-    use std::str::FromStr;
-
-    use cedar_policy::PolicySet;
-
     let config = basic_config();
     let schema = crate::generate_schema_for_resource(&config, "document").expect("schema");
     let policies = PolicySet::from_str(
@@ -24,7 +28,7 @@ fn validation_given_unknown_action_then_rejects_policy_set() {
     )
     .expect("syntactically valid policy");
 
-    let result = crate::bundle::validate_policy_set(&schema, &policies, 0);
+    let result = validate_policy_set(&schema, &policies, 0);
 
     assert!(
         result.is_err(),
@@ -36,15 +40,9 @@ fn validate_policy_text(
     config: &authz_types::ValidatedConfigurationModel,
     policy: &str,
 ) -> Result<(), crate::CedarError> {
-    use std::str::FromStr;
-
     let schema = crate::generate_schema_for_resource(config, "document").expect("schema");
     let policies = PolicySet::from_str(policy).expect("syntactically valid policy");
-    crate::bundle::validate_policy_set(
-        &schema,
-        &policies,
-        crate::bundle::GENERATED_POLICY_MAX_DEREF_LEVEL,
-    )
+    validate_policy_set(&schema, &policies, GENERATED_POLICY_MAX_DEREF_LEVEL)
 }
 
 #[test]
@@ -85,10 +83,6 @@ fn validation_given_policy_from_another_schema_slice_then_rejects_policy_set() {
 
 #[test]
 fn validation_given_template_link_bound_to_incompatible_principal_then_rejects_policy_set() {
-    use std::str::FromStr;
-
-    use cedar_policy::{EntityUid, PolicyId, SlotId, Template};
-
     let config = basic_config();
     let schema = crate::generate_schema_for_resource(&config, "document").expect("schema");
     let template = Template::parse(
@@ -109,11 +103,7 @@ fn validation_given_template_link_bound_to_incompatible_principal_then_rejects_p
         )
         .expect("link is syntactically complete");
 
-    let result = crate::bundle::validate_policy_set(
-        &schema,
-        &policies,
-        crate::bundle::GENERATED_POLICY_MAX_DEREF_LEVEL,
-    );
+    let result = validate_policy_set(&schema, &policies, GENERATED_POLICY_MAX_DEREF_LEVEL);
 
     assert!(result.is_err());
 }
@@ -139,7 +129,6 @@ fn base_resource() -> ResourceType {
 
 fn basic_config() -> authz_types::ValidatedConfigurationModel {
     ConfigurationModel {
-        version: 1,
         resource_types: vec![base_resource()],
         permissions: vec![],
         roles: vec![],
@@ -168,54 +157,9 @@ fn parse_policy_set(payload: &str) -> PolicySet {
     PolicySet::from_json_str(payload).expect("policy set json")
 }
 
-fn legacy_policy_payload_len(roles: &[Role]) -> usize {
-    let token_guard = |action_id: &str| {
-        format!(
-            "(!context._authz.token_present || (context._authz.token_valid && \
-             (!context._authz.token_resource_filter_enabled || resource in \
-             context._authz.token_resource_filter) && (!context._authz.token_org_id_present || \
-             (resource has org_id && resource.org_id == context._authz.token_org_id && \
-             context._authz.token_owner_org_ids.contains(context._authz.token_org_id))) && \
-             context._authz.allowed_actions.contains(\"{action_id}\")))"
-        )
-    };
-
-    let mut policies = Vec::new();
-    let mut idx = 0_usize;
-    for role in roles {
-        for action_name in ["read", "write"] {
-            policies.push(format!(
-                r#"@id("pol_{idx}")
-permit(
-  principal in Authz::Role::"{role_id}",
-  action == Authz::Action::"document:{action_name}",
-  resource is Authz::Document
-) when {{ {guard} }};"#,
-                role_id = role.id,
-                guard = token_guard(&format!("document:{action_name}"))
-            ));
-            idx += 1;
-        }
-    }
-    policies.push(format!(
-        r#"@id("pol_{idx}")
-permit(
-  principal,
-  action == Authz::Action::"document:read",
-  resource is Authz::Document
-) when {{ resource.is_public == true && {} }};"#,
-        token_guard("document:read")
-    ));
-
-    serde_json::to_string(&policies)
-        .expect("legacy policy payload")
-        .len()
-}
-
 #[test]
 fn manifest_includes_slices() {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![base_resource()],
         permissions: vec![Permission {
             id: "document:editor".into(),
@@ -275,7 +219,6 @@ fn policy_slice_chunks_when_soft_limit_is_exceeded() {
     }
 
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -312,7 +255,8 @@ fn policy_slice_chunks_when_soft_limit_is_exceeded() {
     };
 
     let config = config.into_validated().expect("valid config");
-    let bundle = compile_policy_bundle(&config, 1).expect("bundle");
+    let (bundle, generated) = crate::bundle::compile_policy_bundle_with_policy_sets(&config, 1)
+        .expect("bundle and strictly checked policies");
     assert!(
         bundle.policy_slices.len() > 1,
         "expected multiple policy slices for oversized resource policy set"
@@ -323,6 +267,8 @@ fn policy_slice_chunks_when_soft_limit_is_exceeded() {
             .iter()
             .all(|slice| slice.size_bytes <= SLICE_SOFT_MAX_BYTES)
     );
+    let reparsed = parse_policy_sets(&bundle).expect("policies from public JSON");
+    assert_eq!(generated.by_resource_type, reparsed.by_resource_type);
     for slice in &bundle.policy_slices {
         let policy_set = parse_policy_set(&slice.policies_json);
         for linked in policy_set.policies().filter(|policy| !policy.is_static()) {
@@ -336,62 +282,8 @@ fn policy_slice_chunks_when_soft_limit_is_exceeded() {
 }
 
 #[test]
-fn compact_policy_slices_are_smaller_than_legacy_duplicate_payload() {
-    let mut roles = Vec::new();
-    for idx in 0..200 {
-        roles.push(Role {
-            id: format!("role_{idx}"),
-            name: format!("Bulk {idx}"),
-            description: None,
-            permissions: vec![RolePermission {
-                permission_id: PermissionId::new("document:editor").expect("permission id"),
-                scopes: vec![Scope::Tenant],
-            }],
-            actions: vec![],
-            not_actions: vec![],
-            assignment_policy: crate::bundle::permanent_assignment_policy(),
-        });
-    }
-
-    let legacy_bytes = legacy_policy_payload_len(&roles);
-    let config = ConfigurationModel {
-        version: 1,
-        resource_types: vec![base_resource()],
-        permissions: vec![Permission {
-            id: "document:editor".into(),
-            name: "Editor".into(),
-            actions: permission_actions("document", &["read", "write"]),
-            not_actions: vec![],
-            description: None,
-        }],
-        roles,
-        scope_mappings: Vec::new(),
-        description: None,
-        authn_providers: vec![],
-        step_up_rules: Vec::new(),
-        step_up_config: HashMap::new(),
-        default_step_up_rule: None,
-    }
-    .into_validated()
-    .expect("valid config");
-
-    let bundle = compile_policy_bundle(&config, 1).expect("bundle");
-    let compact_bytes: usize = bundle
-        .policy_slices
-        .iter()
-        .map(|slice| slice.size_bytes)
-        .sum();
-    assert!(
-        compact_bytes < legacy_bytes,
-        "expected compact payload to beat duplicated legacy payload, compact={compact_bytes}, \
-         legacy={legacy_bytes}"
-    );
-}
-
-#[test]
 fn bundle_compilation_is_deterministic() {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![base_resource()],
         permissions: vec![Permission {
             id: "document:editor".into(),
@@ -444,7 +336,6 @@ fn bundle_compilation_is_deterministic() {
 #[test]
 fn compiled_bundle_round_trips_through_public_json() {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![base_resource()],
         permissions: vec![Permission {
             id: "document:editor".into(),
@@ -481,6 +372,12 @@ fn compiled_bundle_round_trips_through_public_json() {
 
     assert_eq!(decoded, bundle);
     assert_eq!(decoded.version, 42);
+    let generated =
+        parse_policy_sets_for_config(&config, &decoded).expect("strictly checked policies");
+    let reparsed = parse_policy_sets(&decoded).expect("policies from public JSON");
+    assert_eq!(generated.by_resource_type, reparsed.by_resource_type);
+    let compiled = compile_policy_sets(&config).expect("policies without a bundle");
+    assert_eq!(compiled.by_resource_type, generated.by_resource_type);
 }
 
 #[test]
@@ -585,7 +482,11 @@ fn parsed_bundles_reject_oversized_policy_slices_before_cedar_parsing() {
     bundle.policy_slices[0].policies_json = "x".repeat(SLICE_SOFT_MAX_BYTES + 1);
 
     let error = parse_policy_sets(&bundle).expect_err("oversized policy slices must be bounded");
-    assert!(error.to_string().contains("policy slice exceeds maximum"));
+    assert!(
+        error
+            .to_string()
+            .contains("policy slice exceeds size limit")
+    );
 }
 
 #[test]
@@ -615,27 +516,21 @@ fn compiled_bundle_manifest_binds_all_payloads_with_digests() {
     let bundle = compile_policy_bundle(&basic_config(), 7).expect("bundle");
 
     assert_eq!(bundle.manifest.version, 7);
-    assert!(
-        bundle
-            .manifest
-            .config_fingerprint
-            .as_deref()
-            .is_some_and(|value| value.len() == 64)
-    );
-    assert!(bundle.manifest.base_schema_sha256.is_some());
+    assert_eq!(bundle.manifest.config_fingerprint.len(), 64);
+    assert_eq!(bundle.manifest.base_schema_sha256.len(), 64);
     assert!(
         bundle
             .manifest
             .schema_slices
             .iter()
-            .all(|slice| slice.sha256.is_some())
+            .all(|slice| slice.sha256.len() == 64)
     );
     assert!(
         bundle
             .manifest
             .policy_slices
             .iter()
-            .all(|slice| slice.sha256.is_some())
+            .all(|slice| slice.sha256.len() == 64)
     );
     parse_policy_sets(&bundle).expect("compiled bundle integrity");
 }
@@ -645,12 +540,12 @@ fn parsed_bundle_rejects_missing_or_mutated_integrity_metadata() {
     let original = compile_policy_bundle(&basic_config(), 1).expect("bundle");
 
     let mut missing_fingerprint = original.clone();
-    missing_fingerprint.manifest.config_fingerprint = None;
-    let error = parse_policy_sets(&missing_fingerprint).expect_err("legacy metadata must reject");
+    missing_fingerprint.manifest.config_fingerprint = String::new();
+    let error = parse_policy_sets(&missing_fingerprint).expect_err("empty fingerprint must reject");
     assert!(
         error
             .to_string()
-            .contains("configuration fingerprint is missing")
+            .contains("configuration fingerprint is empty")
     );
 
     let mut mutated_payload = original.clone();
@@ -663,33 +558,9 @@ fn parsed_bundle_rejects_missing_or_mutated_integrity_metadata() {
     );
 
     let mut mutated_manifest = original;
-    mutated_manifest.manifest.base_schema_sha256 = Some("0".repeat(64));
+    mutated_manifest.manifest.base_schema_sha256 = "0".repeat(64);
     let error = parse_policy_sets(&mutated_manifest).expect_err("mutated manifest must reject");
     assert!(error.to_string().contains("base schema digest mismatch"));
-}
-
-use authz_types::{StepUpConfig, StepUpRule};
-use sha2::{Digest, Sha256};
-
-use crate::configuration_fingerprint;
-
-fn resource_type() -> ResourceType {
-    ResourceType {
-        id: "document".into(),
-        name: "Document".into(),
-        description: None,
-        actions: vec![
-            ActionDefinition {
-                name: "read".into(),
-                description: None,
-            },
-            ActionDefinition {
-                name: "write".into(),
-                description: None,
-            },
-        ],
-        context_schema: None,
-    }
 }
 
 fn step_up_model(
@@ -710,8 +581,7 @@ fn step_up_model(
     );
 
     ConfigurationModel {
-        version: 1,
-        resource_types: vec![resource_type()],
+        resource_types: vec![base_resource()],
         permissions: Vec::new(),
         roles: Vec::new(),
         scope_mappings: Vec::new(),
@@ -820,8 +690,7 @@ fn given_repeated_role_grants_when_compiling_then_oversized_template_fails_close
         })
         .collect();
     let model = ConfigurationModel {
-        version: 1,
-        resource_types: vec![resource_type()],
+        resource_types: vec![base_resource()],
         permissions: vec![Permission {
             id: "document:editor".into(),
             name: "Editor".into(),
@@ -866,6 +735,58 @@ fn given_repeated_role_grants_when_compiling_then_oversized_template_fails_close
 }
 
 #[test]
+fn given_policies_over_the_total_limit_when_compiling_then_publication_is_refused() {
+    // Given a valid model whose slices each fit, while together they exceed
+    // what a runtime loads. One long sign-in method makes every policy large.
+    let policy_bytes = 100 * 1024;
+    let action_names = (0..=BUNDLE_POLICY_MAX_BYTES / policy_bytes)
+        .map(|index| format!("a{index}"))
+        .collect::<Vec<_>>();
+    let actions = action_names.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut model = document_model(
+        &actions,
+        vec![document_permission("document:editor", &actions, &[])],
+        vec![role("editor", &[("document:editor", &[Scope::Tenant])])],
+    );
+    model.step_up_rules = vec![StepUpRule::require_amr(
+        "long",
+        "Long method",
+        vec!["x".repeat(policy_bytes)],
+    )];
+    model.default_step_up_rule = Some("long".into());
+    let config = model.into_validated().expect("valid config");
+
+    // When it is compiled for publication.
+    let error = compile_policy_bundle(&config, 1)
+        .expect_err("a bundle that no runtime loads must not be published");
+
+    // Then it is refused with the limit that loading applies.
+    assert!(
+        error.to_string().contains("policy bundle exceeds maximum"),
+        "{error}"
+    );
+}
+
+#[test]
+fn given_one_model_when_the_generator_version_changes_then_the_fingerprint_changes() {
+    // Given one model compiled by this generator and by the one before it.
+    let config = basic_config();
+    let current = configuration_fingerprint(&config).expect("current fingerprint");
+    let previous = fingerprint_for_generator(&config, BUNDLE_GENERATOR_VERSION - 1)
+        .expect("previous fingerprint");
+    let mut bundle = compile_policy_bundle(&config, 1).expect("bundle");
+    assert_eq!(bundle.manifest.config_fingerprint, current);
+
+    // When the earlier generator's bundle is loaded for the same model.
+    bundle.manifest.config_fingerprint = previous;
+    let error = parse_policy_sets_for_config(&config, &bundle)
+        .expect_err("policies of another generator must not be used");
+
+    // Then it is refused by its fingerprint.
+    assert!(error.to_string().contains("fingerprint does not match"));
+}
+
+#[test]
 fn given_compiled_bundle_when_serialized_and_decoded_then_integrity_metadata_survives() {
     // Given a valid public bundle with a schema and policy payload.
     let config = step_up_model([("read", "rule_read")])
@@ -881,8 +802,8 @@ fn given_compiled_bundle_when_serialized_and_decoded_then_integrity_metadata_sur
     // bytes.
     assert_eq!(decoded, bundle);
     assert_eq!(
-        decoded.manifest.base_schema_sha256.as_deref(),
-        Some(digest(&decoded.base_schema_json).as_str())
+        decoded.manifest.base_schema_sha256,
+        digest(&decoded.base_schema_json)
     );
     for (slice, metadata) in decoded
         .schema_slices
@@ -890,10 +811,7 @@ fn given_compiled_bundle_when_serialized_and_decoded_then_integrity_metadata_sur
         .zip(decoded.manifest.schema_slices.iter())
     {
         assert_eq!(metadata.size_bytes, slice.schema_json.len());
-        assert_eq!(
-            metadata.sha256.as_deref(),
-            Some(digest(&slice.schema_json).as_str())
-        );
+        assert_eq!(metadata.sha256, digest(&slice.schema_json));
     }
     for (slice, metadata) in decoded
         .policy_slices
@@ -901,10 +819,7 @@ fn given_compiled_bundle_when_serialized_and_decoded_then_integrity_metadata_sur
         .zip(decoded.manifest.policy_slices.iter())
     {
         assert_eq!(metadata.size_bytes, slice.policies_json.len());
-        assert_eq!(
-            metadata.sha256.as_deref(),
-            Some(digest(&slice.policies_json).as_str())
-        );
+        assert_eq!(metadata.sha256, digest(&slice.policies_json));
     }
     validate_bundle_integrity(&decoded).expect("decoded bundle integrity");
 }

@@ -96,6 +96,45 @@ fn given_duplicate_client_data_members_when_parsing_then_reject() {
     ));
 }
 
+/// WebKit writes no `crossOrigin` member for a same-origin ceremony.
+#[test]
+fn given_client_data_without_cross_origin_when_parsing_then_it_is_same_origin() {
+    for ceremony in ["webauthn.create", "webauthn.get"] {
+        let json = format!(
+            r#"{{"type":"{ceremony}","challenge":"{CHALLENGE_B64}","origin":"https://example.test"}}"#
+        );
+        let parsed = parse_client_data(json.as_bytes(), ceremony, &policy())
+            .expect("the member is optional");
+        assert!(!parsed.cross_origin);
+        assert_eq!(parsed.top_origin, None);
+    }
+}
+
+#[test]
+fn given_top_origin_without_cross_origin_when_parsing_then_reject() {
+    let json = br#"{"type":"webauthn.get","challenge":"AAAAAAAAAAAAAAAAAAAAAA","origin":"https://example.test","topOrigin":"https://parent.test"}"#;
+    assert!(matches!(
+        parse_client_data(json, "webauthn.get", &policy()),
+        Err(WebAuthnError::OriginMismatch)
+    ));
+}
+
+#[test]
+fn given_cross_origin_that_is_not_a_boolean_when_parsing_then_reject() {
+    for value in ["null", "\"false\"", "0"] {
+        let json = format!(
+            r#"{{"type":"webauthn.get","challenge":"{CHALLENGE_B64}","origin":"https://example.test","crossOrigin":{value}}}"#
+        );
+        assert!(
+            matches!(
+                parse_client_data(json.as_bytes(), "webauthn.get", &policy()),
+                Err(WebAuthnError::ClientData)
+            ),
+            "{value}"
+        );
+    }
+}
+
 #[test]
 fn given_cross_origin_client_data_when_top_origin_is_not_allowlisted_then_reject() {
     let json = br#"{"type":"webauthn.get","challenge":"AAAAAAAAAAAAAAAAAAAAAA","origin":"https://example.test","crossOrigin":true,"topOrigin":"https://parent.test"}"#;

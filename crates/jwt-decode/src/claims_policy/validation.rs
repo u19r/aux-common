@@ -304,12 +304,10 @@ impl<'a> ClaimsPolicy<'a> {
         let Some(values) = value.as_array() else {
             return Err(Self::invalid_claim("aud"));
         };
-        values
-            .iter()
-            .map(|value| value.as_str().ok_or_else(|| Self::invalid_claim("aud")))
-            .collect::<Result<Vec<_>>>()
-            .map(AudienceRef::Multiple)
-            .map(Some)
+        if values.iter().any(|value| !value.is_string()) {
+            return Err(Self::invalid_claim("aud"));
+        }
+        Ok(Some(AudienceRef::Multiple(values)))
     }
 
     fn unix_seconds(now: SystemTime) -> Result<i64> {
@@ -368,14 +366,14 @@ impl RegisteredClaimRefs<'_> {
 
 pub(crate) enum AudienceRef<'a> {
     Single(&'a str),
-    Multiple(Vec<&'a str>),
+    Multiple(&'a [Value]),
 }
 
 impl AudienceRef<'_> {
     fn contains(&self, expected: &str) -> bool {
         match self {
             Self::Single(value) => *value == expected,
-            Self::Multiple(values) => values.contains(&expected),
+            Self::Multiple(values) => values.iter().any(|value| value.as_str() == Some(expected)),
         }
     }
 
@@ -390,7 +388,10 @@ impl AudienceRef<'_> {
         match self {
             Self::Single(value) => !value.is_empty(),
             Self::Multiple(values) => {
-                !values.is_empty() && values.iter().all(|value| !value.is_empty())
+                !values.is_empty()
+                    && values
+                        .iter()
+                        .all(|value| value.as_str().is_some_and(|value| !value.is_empty()))
             }
         }
     }

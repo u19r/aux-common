@@ -366,19 +366,16 @@ fn given_sensitive_suffix_candidates_when_checked_then_only_field_boundaries_mat
 fn given_parent_and_child_span_states_when_snapshot_is_flattened_then_depth_and_events_are_preserved()
  {
     let mut parent = SpanState::new(
-        "service",
         "root",
         Level::INFO,
         SpanFields::new(FieldEmissionMode::RedactSensitive, Vec::new(), Vec::new()),
     );
     parent.record_event(
         "parent-event",
-        "service",
         Level::INFO,
         SpanFields::new(FieldEmissionMode::RedactSensitive, Vec::new(), Vec::new()),
     );
     let mut child = SpanState::new(
-        "database",
         "child",
         Level::WARN,
         SpanFields::new(FieldEmissionMode::RedactSensitive, Vec::new(), Vec::new()),
@@ -387,7 +384,6 @@ fn given_parent_and_child_span_states_when_snapshot_is_flattened_then_depth_and_
     child.fields.insert_value("secret", json!("hidden"));
     child.record_event(
         "child-event",
-        "database",
         Level::WARN,
         SpanFields::new(FieldEmissionMode::RedactSensitive, Vec::new(), Vec::new()),
     );
@@ -409,7 +405,7 @@ fn given_parent_and_child_span_states_when_snapshot_is_flattened_then_depth_and_
     // deterministic.
     assert_eq!(minimal.len(), 2);
     assert_eq!(full.len(), 2);
-    assert_eq!(full[1].parent_target, Some("service"));
+    assert_eq!(full[1].parent_name, Some("root"));
     assert_eq!(full[1].depth, 1);
     assert!(snapshot.children.is_empty());
     assert_eq!(full[0].events.len(), 2);
@@ -432,32 +428,30 @@ fn given_trace_rule_candidates_when_matching_snapshot_then_name_field_event_and_
     // Given a snapshot whose level can pass or fail before matching its feature
     // paths.
     let high_level =
-        SpanState::new("target", "orders.query", Level::DEBUG, base_fields.clone()).into_snapshot();
+        SpanState::new("orders.query", Level::DEBUG, base_fields.clone()).into_snapshot();
     assert!(!high_level.matches_trace_rule(&rule));
 
     // When the span name, feature field, event, or child supplies the
     // configured feature.
     let name_match =
-        SpanState::new("target", "orders.query", Level::INFO, base_fields.clone()).into_snapshot();
+        SpanState::new("orders.query", Level::INFO, base_fields.clone()).into_snapshot();
     assert!(name_match.matches_trace_rule(&rule));
 
     let mut feature_fields = base_fields.clone();
     feature_fields.insert_str("feature", "orders.storage");
-    let feature_match =
-        SpanState::new("target", "other", Level::INFO, feature_fields).into_snapshot();
+    let feature_match = SpanState::new("other", Level::INFO, feature_fields).into_snapshot();
     assert!(feature_match.matches_trace_rule(&rule));
 
-    let mut event_parent = SpanState::new("target", "other", Level::INFO, base_fields.clone());
+    let mut event_parent = SpanState::new("other", Level::INFO, base_fields.clone());
     let mut event_fields =
         SpanFields::new(FieldEmissionMode::RedactSensitive, Vec::new(), Vec::new());
     event_fields.insert_str("feature", "orders.event");
-    event_parent.record_event("event", "target", Level::INFO, event_fields);
+    event_parent.record_event("event", Level::INFO, event_fields);
     let event_match = event_parent.into_snapshot();
     assert!(event_match.matches_trace_rule(&rule));
 
-    let child = SpanState::new("target", "orders.child", Level::INFO, base_fields).into_snapshot();
+    let child = SpanState::new("orders.child", Level::INFO, base_fields).into_snapshot();
     let mut child_parent = SpanState::new(
-        "target",
         "other",
         Level::INFO,
         SpanFields::new(FieldEmissionMode::RedactSensitive, Vec::new(), Vec::new()),
@@ -468,7 +462,6 @@ fn given_trace_rule_candidates_when_matching_snapshot_then_name_field_event_and_
 
     // Then unrelated names remain excluded.
     let unrelated = SpanState::new(
-        "target",
         "users.query",
         Level::INFO,
         SpanFields::new(FieldEmissionMode::RedactSensitive, Vec::new(), Vec::new()),
@@ -492,7 +485,8 @@ fn given_spanless_and_minimal_events_when_layer_emits_then_root_policy_and_trace
     };
     let config = TracingConfig::new(
         "stdout",
-        FieldSecurityPolicy::default_allowlist_and_blocklist(),
+        FieldSecurityPolicy::default_allowlist_and_blocklist()
+            .with_extra_top_level_fields(["message".to_owned()]),
         RootSpanPolicy::new(vec!["debug-root".to_string()], Vec::new()),
     )
     .with_trace_rules(vec![TraceRuleConfig {
@@ -529,6 +523,14 @@ fn given_spanless_and_minimal_events_when_layer_emits_then_root_policy_and_trace
         .map(|line| serde_json::from_str::<Value>(line).expect("log json"))
         .collect::<Vec<_>>();
     assert_eq!(entries[0]["severity_text"], "WARN");
+    assert_eq!(entries[0]["body"]["message"], "warning-event");
+    assert_eq!(entries[1]["body"]["message"], "kept-debug-event");
+    assert_eq!(entries[1]["attributes"]["feature"], "debug-feature");
+    for event in &entries[..2] {
+        assert!(event["attributes"].get("name").is_none());
+        assert!(event["attributes"].get("target").is_none());
+        assert!(event["body"]["events"][0].get("target").is_none());
+    }
     assert_eq!(entries[1]["severity_text"], "DEBUG");
     assert_eq!(entries[2]["body"]["message"], "debug-root");
     assert!(entries[2]["body"]["spans"].is_array());
@@ -558,7 +560,8 @@ fn given_warn_http_root_with_child_when_root_closes_then_full_child_details_are_
     };
     let config = TracingConfig::new(
         "stdout",
-        FieldSecurityPolicy::default_allowlist_and_blocklist(),
+        FieldSecurityPolicy::default_allowlist_and_blocklist()
+            .with_extra_top_level_fields(["message".to_owned()]),
         RootSpanPolicy::for_http_services(),
     );
     let layer = WideLogLayer::new_with_sink(&config, sink).expect("wide log layer");
@@ -599,11 +602,13 @@ fn given_warn_http_root_with_child_when_root_closes_then_full_child_details_are_
     let spans = entry["body"]["spans"].as_array().expect("full spans");
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0]["name"], "database.query");
-    assert_eq!(spans[0]["parent_target"], "http");
+    assert_eq!(spans[0]["parent_name"], "http.request");
     assert_eq!(spans[0]["depth"], 1);
     assert_eq!(spans[0]["operation_name"], "orders.load");
     assert_eq!(spans[0]["status_code"], 200);
-    assert_eq!(spans[0]["events"][0]["target"], "database");
+    assert!(spans[0]["events"][0].get("target").is_none());
+    assert!(spans[0].get("target").is_none());
+    assert_eq!(spans[0]["events"][0]["message"], "query complete");
 }
 
 #[test]
@@ -879,4 +884,31 @@ fn percent_improvement(baseline: Duration, optimized: Duration) -> f64 {
     let baseline = baseline.as_nanos() as f64;
     let optimized = optimized.as_nanos() as f64;
     ((baseline - optimized) / baseline) * 100.0
+}
+
+#[test]
+fn given_restricted_fields_when_spanless_events_are_written_then_text_and_locations_stay_private() {
+    for policy in [
+        FieldSecurityPolicy::typed_only(vec!["message".to_owned()], Vec::new()),
+        FieldSecurityPolicy::default_allowlist_and_blocklist(),
+    ] {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let lines = Arc::clone(&captured);
+        let config = TracingConfig::new("stdout", policy, RootSpanPolicy::for_http_services());
+        let layer = WideLogLayer::new_with_sink(
+            &config,
+            Arc::new(move |line: String| lines.lock().unwrap().push(line)),
+        )
+        .unwrap();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            tracing::warn!(target: "internal::source", message = "private-text");
+        });
+        let entries = captured.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].contains("private-text"));
+        assert!(!entries[0].contains("internal::source"));
+        assert!(!entries[0].contains(".rs:"));
+        let entry: Value = serde_json::from_str(&entries[0]).unwrap();
+        assert_eq!(entry["body"]["message"], "WARN");
+    }
 }

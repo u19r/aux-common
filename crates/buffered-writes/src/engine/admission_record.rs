@@ -1,56 +1,12 @@
 use super::state::Engine;
 use crate::{
     batch::AdmittedRecord,
-    configuration::{BackpressurePolicy, Deadline, OperationId, WriteOptions},
+    configuration::{Deadline, OperationId},
     error::{EncodeError, WriteError},
     retention::RetentionState,
 };
 
-pub(super) struct StagingReservation<'a> {
-    _turn: futures_util::lock::MutexGuard<'a, ()>,
-    available_bytes: usize,
-}
-
-impl<'a> StagingReservation<'a> {
-    pub(super) fn new(
-        turn: futures_util::lock::MutexGuard<'a, ()>,
-        available_bytes: usize,
-    ) -> Self {
-        Self {
-            _turn: turn,
-            available_bytes,
-        }
-    }
-}
-
 impl<T: Send + Sync + 'static> Engine<T> {
-    pub(super) async fn prepare_staged_record(
-        &self,
-        item: T,
-        options: WriteOptions,
-        deadline: Deadline,
-        staging: &mut StagingReservation<'_>,
-    ) -> Result<AdmittedRecord, WriteError> {
-        self.check_staging_deadline(deadline, options.operation_id())?;
-        let mut record = self.create_admission_record(&item, options)?;
-        loop {
-            self.check_staging_deadline(deadline, Some(&record.operation_id))?;
-            record.payload = bytes::Bytes::new();
-            match self.encode_staged_record(&item, &mut record, staging.available_bytes) {
-                Err(WriteError::Full)
-                    if self.cfg.capacity.backpressure_policy()
-                        == BackpressurePolicy::WaitUntilDeadline =>
-                {
-                    staging.available_bytes = self
-                        .wait_for_staging_bytes(deadline, &record.operation_id)
-                        .await?;
-                }
-                Err(error) => return Err(error),
-                Ok(()) => return Ok(record),
-            }
-        }
-    }
-
     pub(super) fn check_staging_deadline(
         &self,
         requested: Deadline,
@@ -84,12 +40,13 @@ impl<T: Send + Sync + 'static> Engine<T> {
             .saturating_add(RetentionState::admission_receipt_bytes(record))
     }
 
-    fn encode_staged_record(
+    pub(super) fn encode_staged_record(
         &self,
         item: &T,
         record: &mut AdmittedRecord,
         available: usize,
     ) -> Result<(), WriteError> {
+        record.payload = bytes::Bytes::new();
         let overhead = record
             .accounted_bytes()
             .saturating_add(RetentionState::admission_receipt_bytes(record));
@@ -127,19 +84,5 @@ impl<T: Send + Sync + 'static> Engine<T> {
             return Err(WriteError::Full);
         }
         Ok(())
-    }
-
-    async fn wait_for_staging_bytes(
-        &self,
-        deadline: Deadline,
-        id: &OperationId,
-    ) -> Result<usize, WriteError> {
-        loop {
-            self.wait_for_capacity(deadline, Some(id)).await?;
-            match self.available_staging_bytes(deadline, Some(id)).await {
-                Err(WriteError::Full) => {}
-                result => return result,
-            }
-        }
     }
 }

@@ -41,7 +41,7 @@ fn given_default_stdout_when_initialising_tracing_then_startup_succeeds() {
         let config = TracingConfig::with_default_security();
         let (filter, _) = resolve_filter(&config).expect("default filter");
         init_tracing(&config, filter).expect("stdout tracing initialization");
-        tracing::warn!(target: "telemetry_startup_test", "stdout probe");
+        tracing::warn!(target: "telemetry_startup_test", feature = "startup", "stdout probe");
         return;
     }
 
@@ -59,7 +59,14 @@ fn given_default_stdout_when_initialising_tracing_then_startup_succeeds() {
         .expect("run isolated stdout initialization");
 
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("telemetry_startup_test"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let entry = stdout
+        .lines()
+        .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .expect("startup event");
+    assert_eq!(entry["body"]["message"], "startup");
+    assert_eq!(entry["attributes"]["feature"], "startup");
+    assert!(!stdout.contains("telemetry_startup_test"));
 }
 
 #[test]
@@ -182,8 +189,8 @@ async fn given_buffered_metering_when_drained_then_authenticated_scrape_exposes_
         "{text}"
     );
     assert!(text.contains("buffered_metering_items_total{event=\"flush_completed\"} 1"));
-    assert!(text.contains("# TYPE buffered_metering_duration_seconds summary"));
-    assert!(text.contains("buffered_metering_duration_seconds_count{phase=\"drain\"} 1"));
+    assert!(text.contains("# TYPE buffered_metering_duration_ms histogram"));
+    assert!(text.contains("buffered_metering_duration_ms_count{phase=\"drain\"} 1"));
     assert!(!text.contains("scrape-private"));
 }
 

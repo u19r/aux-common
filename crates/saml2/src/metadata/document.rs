@@ -1,9 +1,14 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::{MetadataSsoBinding, SamlError, metadata::constants::*};
+
+const MAX_CERTIFICATE_INPUT_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetadataWarning {
@@ -11,7 +16,11 @@ pub enum MetadataWarning {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub struct CertificateDer(Vec<u8>);
+pub struct CertificateDer {
+    bytes: Vec<u8>,
+    not_before_seconds: i64,
+    not_after_seconds: i64,
+}
 
 impl std::fmt::Debug for CertificateDer {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -22,7 +31,89 @@ impl std::fmt::Debug for CertificateDer {
 impl CertificateDer {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    /// Decode one PEM certificate or base64 DER. This establishes structure,
+    /// not trust or whether the certificate is current.
+    pub fn parse(input: &str) -> Result<Self, SamlError> {
+        Self::from_der(Self::decode(input)?)
+    }
+
+    /// The digest covers the complete certificate DER.
+    #[must_use]
+    pub fn fingerprint_sha256(&self) -> [u8; 32] {
+        Sha256::digest(&self.bytes).into()
+    }
+
+    /// Validate representable, increasing validity instants without reading a
+    /// clock. RFC 5280 writes "no expiration date" as 99991231235959Z, which is
+    /// after the last `Timestamp`, so an end that late is that last instant.
+    pub fn validity(&self) -> Result<(Timestamp, Timestamp), SamlError> {
+        let instant = |seconds: i64| {
+            Timestamp::from_second(seconds).map_err(|_| SamlError::InvalidCertificate)
+        };
+        let not_before = instant(self.not_before_seconds)?;
+        let not_after = instant(self.not_after_seconds.min(Timestamp::MAX.as_second()))?;
+        if not_before >= not_after {
+            return Err(SamlError::InvalidCertificate);
+        }
+        Ok((not_before, not_after))
+    }
+
+    pub(crate) fn decode(input: &str) -> Result<Vec<u8>, SamlError> {
+        if input.len() > MAX_CERTIFICATE_INPUT_BYTES {
+            return Err(SamlError::InvalidCertificate);
+        }
+        let text = input.trim();
+        if text.contains("BEGIN CERTIFICATE") {
+            let blocks = pem::parse_many(text).map_err(|_| SamlError::InvalidCertificate)?;
+            if blocks.len() != 1 || !text.ends_with("-----END CERTIFICATE-----") {
+                return Err(SamlError::InvalidCertificate);
+            }
+            let certificate = blocks
+                .into_iter()
+                .next()
+                .ok_or(SamlError::InvalidCertificate)?;
+            if certificate.tag() != "CERTIFICATE" {
+                return Err(SamlError::InvalidCertificate);
+            }
+            Ok(certificate.into_contents())
+        } else {
+            let encoded = text.split_whitespace().collect::<String>();
+            STANDARD
+                .decode(&encoded)
+                .or_else(|_| STANDARD_NO_PAD.decode(&encoded))
+                .map_err(|_| SamlError::InvalidCertificate)
+        }
+    }
+
+    pub(crate) fn parse_der(bytes: &[u8]) -> Result<X509Certificate<'_>, SamlError> {
+        if bytes.is_empty() || bytes.len() > 64 * 1024 {
+            return Err(SamlError::InvalidCertificate);
+        }
+        let (remaining, certificate) =
+            X509Certificate::from_der(bytes).map_err(|_| SamlError::InvalidCertificate)?;
+        if !remaining.is_empty() {
+            return Err(SamlError::InvalidCertificate);
+        }
+        Ok(certificate)
+    }
+
+    fn from_der(bytes: Vec<u8>) -> Result<Self, SamlError> {
+        let certificate = Self::parse_der(&bytes)?;
+        let not_before_seconds = certificate.validity().not_before.timestamp();
+        let not_after_seconds = certificate.validity().not_after.timestamp();
+        Ok(Self {
+            bytes,
+            not_before_seconds,
+            not_after_seconds,
+        })
     }
 }
 
@@ -52,9 +143,10 @@ impl CertificateTrustPolicy {
         Ok(Self { fingerprints })
     }
 
-    fn accepts_der(&self, der: &[u8]) -> bool {
-        let fingerprint: [u8; 32] = Sha256::digest(der).into();
-        self.fingerprints.binary_search(&fingerprint).is_ok()
+    fn accepts_certificate(&self, certificate: &CertificateDer) -> bool {
+        self.fingerprints
+            .binary_search(&certificate.fingerprint_sha256())
+            .is_ok()
     }
 }
 
@@ -122,7 +214,7 @@ impl UnverifiedMetadata {
         if self
             .certificates
             .iter()
-            .all(|certificate| policy.accepts_der(certificate.as_bytes()))
+            .all(|certificate| policy.accepts_certificate(certificate))
         {
             Ok(())
         } else {
@@ -390,8 +482,8 @@ fn extract_certificates(
     if certificates.len() > 1 {
         warnings.push(MetadataWarning::MultipleSigningCertificates);
     }
-    certificates.sort_by(|left, right| left.0.cmp(&right.0));
-    certificates.dedup_by(|left, right| left.0 == right.0);
+    certificates.sort_by(|left, right| left.bytes.cmp(&right.bytes));
+    certificates.dedup_by(|left, right| left.bytes == right.bytes);
     Ok(certificates)
 }
 
@@ -471,15 +563,7 @@ fn parse_certificate(
     let bytes = STANDARD
         .decode(encoded)
         .map_err(|_| SamlError::InvalidCertificate)?;
-    if bytes.is_empty() || bytes.len() > 64 * 1024 {
-        return Err(SamlError::InvalidCertificate);
-    }
-    let (remainder, _) =
-        X509Certificate::from_der(&bytes).map_err(|_| SamlError::InvalidCertificate)?;
-    if !remainder.is_empty() {
-        return Err(SamlError::InvalidCertificate);
-    }
-    Ok(CertificateDer(bytes))
+    CertificateDer::from_der(bytes)
 }
 
 /// Ignored hints still must be text-only so nested key material cannot hide

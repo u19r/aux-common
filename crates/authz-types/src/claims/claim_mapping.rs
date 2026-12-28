@@ -13,7 +13,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
-use utoipa::ToSchema;
 
 use super::constants::{
     MAX_CLAIM_MAPPING_PATH_BYTES, MAX_CLAIM_MAPPING_PATTERN_BYTES,
@@ -48,8 +47,8 @@ fn is_claim_mapping_forbidden_character(character: char) -> bool {
     Serialize,
     Deserialize,
     JsonSchema,
-    ToSchema,
 )]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimMappingOutput {
     #[default]
@@ -59,10 +58,11 @@ pub enum ClaimMappingOutput {
     SamlAssertion,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ClaimMappingSpec {
     /// Source claim path.  Paths use a bounded JSONPath subset rooted at `$`.
-    #[schema(value_type = serde_json::Value)]
+    #[cfg_attr(feature = "openapi", schema(value_type = serde_json::Value))]
     pub source: ClaimPath,
     /// Top-level output claim name.  Nested output is represented by the
     /// template value rather than arbitrary output-path mutation.
@@ -82,13 +82,12 @@ pub struct ClaimMappingSpec {
     /// with captures from `pattern`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_pattern: Option<String>,
-    #[schema(value_type = serde_json::Value)]
+    #[cfg_attr(feature = "openapi", schema(value_type = serde_json::Value))]
     pub template: ClaimTemplate,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, ToSchema,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimMappingMatcher {
     #[default]

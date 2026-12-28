@@ -1,15 +1,15 @@
-use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier as _};
-use sha2::{Digest as _, Sha256};
+use ciborium::value::Value;
 
 use crate::{
     WebAuthnError,
-    cbor::parse_cose_key,
+    cbor::{decode_bounded_cbor, parse_cose_key, split_first_item},
     client_data::parse_client_data,
     constants::{
-        MAX_AUTHENTICATOR_DATA_BYTES, MAX_COSE_KEY_BYTES, MAX_CREDENTIAL_ID_BYTES,
-        MAX_SIGNATURE_BYTES, MAX_USER_HANDLE_BYTES, normalize_low_s_signature,
+        COSE_KEY_LIMITS, EXTENSION_DATA_LIMITS, MAX_AUTHENTICATOR_DATA_BYTES, MAX_COSE_KEY_BYTES,
+        MAX_CREDENTIAL_ID_BYTES, MAX_SIGNATURE_BYTES, MAX_USER_HANDLE_BYTES,
     },
-    types::{AssertionInput, AssertionResult, SignCountStatus, UserVerification},
+    signature::verify_ceremony_signature,
+    types::{AssertionInput, AssertionResult, CosePublicKey, SignCountStatus, UserVerification},
 };
 
 pub(crate) struct ParsedAuthenticatorData {
@@ -22,7 +22,9 @@ pub(crate) struct ParsedAuthenticatorData {
 pub(crate) struct AttestedCredentialData {
     pub(crate) aaguid: [u8; 16],
     pub(crate) credential_id: Vec<u8>,
+    /// Exactly the bytes of the COSE key, without extension data.
     pub(crate) cose_key: Vec<u8>,
+    pub(crate) public_key: CosePublicKey,
 }
 
 pub fn verify_assertion(input: AssertionInput<'_>) -> Result<AssertionResult, WebAuthnError> {
@@ -47,22 +49,15 @@ pub fn verify_assertion(input: AssertionInput<'_>) -> Result<AssertionResult, We
         return Err(WebAuthnError::RpIdHashMismatch);
     }
     let key = parse_cose_key(input.credential_public_key_cose)?;
-    let mut encoded_key = Vec::with_capacity(65);
-    encoded_key.push(0x04);
-    encoded_key.extend_from_slice(&key.x);
-    encoded_key.extend_from_slice(&key.y);
-    let verifying_key = VerifyingKey::from_sec1_bytes(&encoded_key)
-        .map_err(|_| WebAuthnError::UnsupportedCoseKey)?;
-    let signature =
-        Signature::from_der(input.signature).map_err(|_| WebAuthnError::InvalidSignature)?;
-    let signature = normalize_low_s_signature(&signature);
-    let client_hash = Sha256::digest(input.client_data_json);
-    let mut signed = Vec::with_capacity(input.authenticator_data.len() + client_hash.len());
-    signed.extend_from_slice(input.authenticator_data);
-    signed.extend_from_slice(&client_hash);
-    verifying_key
-        .verify(&signed, &signature)
-        .map_err(|_| WebAuthnError::InvalidSignature)?;
+    if key.algorithm() != input.credential_algorithm {
+        return Err(WebAuthnError::UnsupportedCoseKey);
+    }
+    verify_ceremony_signature(
+        &key,
+        input.authenticator_data,
+        input.client_data_json,
+        input.signature,
+    )?;
     Ok(AssertionResult {
         credential_id: input.credential_id.to_vec(),
         user_handle,
@@ -115,9 +110,6 @@ pub(crate) fn parse_authenticator_data(
     if matches!(user_verification, UserVerification::Required) && flags & 0x04 == 0 {
         return Err(WebAuthnError::UserVerificationRequired);
     }
-    if flags & 0x80 != 0 {
-        return Err(WebAuthnError::UnsupportedExtensions);
-    }
     let sign_count = u32::from_be_bytes(
         bytes[33..37]
             .try_into()
@@ -131,9 +123,7 @@ pub(crate) fn parse_authenticator_data(
         return Err(WebAuthnError::Malformed);
     }
     if !has_attested_data {
-        if bytes.len() != 37 {
-            return Err(WebAuthnError::Malformed);
-        }
+        check_extension_data(flags, &bytes[37..])?;
         return Ok(ParsedAuthenticatorData {
             rp_id_hash,
             flags,
@@ -157,19 +147,41 @@ pub(crate) fn parse_authenticator_data(
     {
         return Err(WebAuthnError::Malformed);
     }
-    let credential_id = bytes[55..55 + credential_id_len].to_vec();
-    let cose = bytes[55 + credential_id_len..].to_vec();
-    let _ = parse_cose_key(&cose)?;
+    let (credential_id, key_and_extensions) = bytes[55..].split_at(credential_id_len);
+    let (cose_key, extension_data) = split_first_item(key_and_extensions, COSE_KEY_LIMITS)?;
+    let public_key = parse_cose_key(cose_key)?;
+    check_extension_data(flags, extension_data)?;
     Ok(ParsedAuthenticatorData {
         rp_id_hash,
         flags,
         sign_count,
         attested: Some(AttestedCredentialData {
             aaguid,
-            credential_id,
-            cose_key: cose,
+            credential_id: credential_id.to_vec(),
+            cose_key: cose_key.to_vec(),
+            public_key,
         }),
     })
+}
+
+/// Checks the bytes after the fixed fields against the ED flag (WebAuthn L3
+/// section 6.1): none when it is clear, one CTAP2 canonical map keyed by
+/// extension identifiers when it is set.
+///
+/// The relying party requests no extension, but browsers and keys may add
+/// outputs such as `credProtect` (L3 sections 7.1 and 7.2). Their content is
+/// dropped here, so it cannot influence a decision.
+fn check_extension_data(flags: u8, bytes: &[u8]) -> Result<(), WebAuthnError> {
+    if flags & 0x80 == 0 {
+        return bytes
+            .is_empty()
+            .then_some(())
+            .ok_or(WebAuthnError::Malformed);
+    }
+    match decode_bounded_cbor(bytes, EXTENSION_DATA_LIMITS) {
+        Ok(Value::Map(entries)) if entries.iter().all(|(name, _)| name.is_text()) => Ok(()),
+        _ => Err(WebAuthnError::UnsupportedExtensions),
+    }
 }
 
 pub(crate) fn classify_counter(previous: u32, current: u32) -> SignCountStatus {

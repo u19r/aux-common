@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use authz_types::ValidatedConfigurationModel;
 use cedar_policy::{
@@ -7,11 +10,10 @@ use cedar_policy::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CedarError,
-    bundle::{
-        BundleManifest, PolicySlice, SLICE_SOFT_MAX_BYTES, SchemaSlice, SliceMeta, enforce_size,
-        sha256_hex, validate_compiled_slices,
-    },
+    BUNDLE_GENERATOR_VERSION, BundleManifest, CedarError, ParsedPolicySets, PolicySlice,
+    SLICE_SOFT_MAX_BYTES, SchemaSlice, SliceMeta,
+    bundle::{check_bundle_limits, enforce_size, sha256_hex, validate_policy_set},
+    constants::GENERATED_POLICY_MAX_DEREF_LEVEL,
     policy::{
         PolicyDocument, StaticPolicyEntry, TemplateGroup, TemplateLinkEntry,
         generate_policy_document_for_resource,
@@ -21,46 +23,73 @@ use crate::{
     },
 };
 
+/// Compiles the policies that a runtime evaluates, without the payloads of a
+/// bundle. The policies are the same as those of [`compile_policy_bundle`],
+/// which publication uses to apply the size limits.
+pub fn compile_policy_sets(
+    config: &ValidatedConfigurationModel,
+) -> Result<ParsedPolicySets, CedarError> {
+    ensure_unique_resource_entity_names(config)?;
+    let by_resource_type = config
+        .resource_types
+        .iter()
+        .map(|resource_type| {
+            let compiled = CompiledResource::compile(config, &resource_type.id)?;
+            Ok((resource_type.id.clone(), Arc::new(compiled.policies)))
+        })
+        .collect::<Result<HashMap<_, _>, CedarError>>()?;
+    Ok(ParsedPolicySets { by_resource_type })
+}
+
 /// Compile a sharded policy bundle (per-resource slices) for a specific config
 /// version.
 pub fn compile_policy_bundle(
     config: &ValidatedConfigurationModel,
     version: u64,
 ) -> Result<CompiledBundle, CedarError> {
+    compile_policy_bundle_with_policy_sets(config, version).map(|(bundle, _)| bundle)
+}
+
+pub(crate) fn compile_policy_bundle_with_policy_sets(
+    config: &ValidatedConfigurationModel,
+    version: u64,
+) -> Result<(CompiledBundle, ParsedPolicySets), CedarError> {
     ensure_unique_resource_entity_names(config)?;
     let config_fingerprint = configuration_fingerprint(config)?;
     let base_schema_json = generate_base_schema()?;
-    enforce_size("base schema", base_schema_json.len()).map_err(CedarError::bundle_compilation)?;
+    enforce_size("base schema", base_schema_json.len())?;
 
     let mut schema_slices = Vec::new();
     let mut policy_slices = Vec::new();
+    let mut by_resource_type = HashMap::with_capacity(config.resource_types.len());
     for rt in &config.resource_types {
-        let schema_json = generate_schema_for_resource(config, &rt.id)?;
+        let CompiledResource {
+            schema_json,
+            document,
+            policies,
+        } = CompiledResource::compile(config, &rt.id)?;
         let schema_size = schema_json.len();
-        enforce_size("schema slice", schema_size).map_err(CedarError::bundle_compilation)?;
+        enforce_size("schema slice", schema_size)?;
+        policy_slices.extend(split_policy_slices(&rt.id, &document)?);
         schema_slices.push(SchemaSlice {
             resource_type: rt.id.clone(),
             schema_json,
             size_bytes: schema_size,
         });
-
-        let policy_document = generate_policy_document_for_resource(config, &rt.id)?;
-        let resource_policy_slices = split_policy_slices(&rt.id, &policy_document)?;
-        policy_slices.extend(resource_policy_slices);
+        by_resource_type.insert(rt.id.clone(), Arc::new(policies));
     }
 
     let mut policy_slice_counts: HashMap<String, usize> = HashMap::new();
-    validate_compiled_slices(&schema_slices, &policy_slices)?;
     let manifest = BundleManifest {
         version,
-        config_fingerprint: Some(config_fingerprint),
-        base_schema_sha256: Some(sha256_hex(base_schema_json.as_bytes())),
+        config_fingerprint,
+        base_schema_sha256: sha256_hex(base_schema_json.as_bytes()),
         schema_slices: schema_slices
             .iter()
             .map(|s| SliceMeta {
                 key: s.resource_type.clone(),
                 size_bytes: s.size_bytes,
-                sha256: Some(sha256_hex(s.schema_json.as_bytes())),
+                sha256: sha256_hex(s.schema_json.as_bytes()),
             })
             .collect(),
         policy_slices: policy_slices
@@ -79,26 +108,63 @@ pub fn compile_policy_bundle(
                     key
                 },
                 size_bytes: s.size_bytes,
-                sha256: Some(sha256_hex(s.policies_json.as_bytes())),
+                sha256: sha256_hex(s.policies_json.as_bytes()),
             })
             .collect(),
         compiled_at_ms: None,
     };
 
-    Ok(CompiledBundle {
+    let bundle = CompiledBundle {
         base_schema_json,
         schema_slices,
         policy_slices,
         manifest,
         version,
-    })
+    };
+    check_bundle_limits(&bundle)
+        .map_err(|error| CedarError::bundle_compilation(error.to_string()))?;
+    Ok((bundle, ParsedPolicySets { by_resource_type }))
 }
 
-/// Return the stable SHA-256 identity of the validated configuration used to
-/// compile a bundle.  Runtime consumers compare this value before parsing
-/// policy JSON so a valid bundle from another configuration cannot be reused.
+/// The generated and strictly validated policy of one resource type.
+struct CompiledResource {
+    schema_json: String,
+    document: NativePolicyDocument,
+    policies: PolicySet,
+}
+
+impl CompiledResource {
+    fn compile(
+        config: &ValidatedConfigurationModel,
+        resource_type: &str,
+    ) -> Result<Self, CedarError> {
+        let schema_json = generate_schema_for_resource(config, resource_type)?;
+        let document = NativePolicyDocument::from_policy_document(
+            &generate_policy_document_for_resource(config, resource_type)?,
+        )?;
+        let policies = policy_set_from(&document.static_policies, &document.template_groups)?;
+        validate_policy_set(&schema_json, &policies, GENERATED_POLICY_MAX_DEREF_LEVEL)?;
+        Ok(Self {
+            schema_json,
+            document,
+            policies,
+        })
+    }
+}
+
+/// Return the stable SHA-256 identity of the generator and the validated
+/// configuration that produce a bundle. Runtime consumers compare this value
+/// before parsing policy JSON, so neither a bundle from another configuration
+/// nor one from another generator can be reused.
 pub fn configuration_fingerprint(
     config: &ValidatedConfigurationModel,
+) -> Result<String, CedarError> {
+    fingerprint_for_generator(config, BUNDLE_GENERATOR_VERSION)
+}
+
+pub(super) fn fingerprint_for_generator(
+    config: &ValidatedConfigurationModel,
+    generator_version: u32,
 ) -> Result<String, CedarError> {
     // The persisted configuration payload deliberately omits the descriptive
     // top-level note (see AuxFn's ConfigEntity persistence path).  Excluding
@@ -109,7 +175,7 @@ pub fn configuration_fingerprint(
     let value = serde_json::to_value(model)
         .map_err(|_| CedarError::bundle_compilation("configuration serialization failed"))?;
     let canonical = canonicalize_json(value);
-    let bytes = serde_json::to_vec(&canonical)
+    let bytes = serde_json::to_vec(&(generator_version, canonical))
         .map_err(|_| CedarError::bundle_compilation("configuration canonicalization failed"))?;
     Ok(sha256_hex(bytes))
 }
@@ -136,14 +202,13 @@ fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
 
 fn split_policy_slices(
     resource_type: &str,
-    document: &PolicyDocument,
+    prepared: &NativePolicyDocument,
 ) -> Result<Vec<PolicySlice>, CedarError> {
-    let prepared = NativePolicyDocument::from_policy_document(document)?;
     if prepared.template_groups.is_empty() {
         let payload = serialize_policy_payload(prepared.static_policies.as_slice(), &[])
             .map_err(|_| policy_slice_error())?;
         let size = payload.len();
-        enforce_size("policy slice", size).map_err(CedarError::bundle_compilation)?;
+        enforce_size("policy slice", size)?;
         return Ok(vec![PolicySlice {
             resource_type: resource_type.to_string(),
             policies_json: payload,
@@ -191,8 +256,7 @@ fn split_policy_slices(
                 let static_only_payload = serialize_policy_payload(static_policies, &[])
                     .map_err(|_| policy_slice_error())?;
                 let static_only_size = static_only_payload.len();
-                enforce_size("policy slice", static_only_size)
-                    .map_err(CedarError::bundle_compilation)?;
+                enforce_size("policy slice", static_only_size)?;
                 slices.push(PolicySlice {
                     resource_type: resource_type.to_string(),
                     policies_json: static_only_payload,
@@ -226,7 +290,7 @@ fn split_policy_slices(
             serialize_policy_payload(prepared.static_policies.as_slice(), &[])
                 .map_err(|_| policy_slice_error())?;
         let static_only_size = static_only_payload.len();
-        enforce_size("policy slice", static_only_size).map_err(CedarError::bundle_compilation)?;
+        enforce_size("policy slice", static_only_size)?;
         slices.push(PolicySlice {
             resource_type: resource_type.to_string(),
             policies_json: static_only_payload,
@@ -315,11 +379,18 @@ fn serialize_policy_payload(
     static_policies: &[Policy],
     template_groups: &[NativeTemplateGroup],
 ) -> Result<String, CedarError> {
+    serialize_policy_set(&policy_set_from(static_policies, template_groups)?)
+}
+
+fn policy_set_from(
+    static_policies: &[Policy],
+    template_groups: &[NativeTemplateGroup],
+) -> Result<PolicySet, CedarError> {
     let mut policies = policy_set_with_static_policies(static_policies)?;
     for group in template_groups {
         add_template_group(&mut policies, group)?;
     }
-    serialize_policy_set(&policies)
+    Ok(policies)
 }
 
 fn policy_set_with_static_policies(static_policies: &[Policy]) -> Result<PolicySet, CedarError> {

@@ -31,21 +31,19 @@ pub use configuration::{
     MAX_PERMISSION_SET_ID_BYTES, MAX_PERMISSION_SET_PERMISSIONS, Permission, PermissionActionRef,
     PermissionId, PermissionSet, PermissionSetAssignment, PermissionSetProtocol,
     PermissionSetSelectionError, ResourceScopingConfig, ResourceType, ResourceTypeId, Role,
-    RoleActionLimit, RoleActionRef, RoleId, RoleLimitAmount, RoleLimitCountScope,
-    RoleLimitCountSource, RoleLimitEnforcementMode, RoleLimitKey, RoleLimitReservationTtlSeconds,
-    RoleLimitThresholds, RoleLimitUnit, RolePermission, Scope, ScopeMappingEntry, ScopingPattern,
+    RoleActionRef, RoleId, RolePermission, Scope, ScopeMappingEntry, ScopingPattern,
     ScopingPatternConfig, StepUpConfig, StepUpRule, ValidatedConfigurationModel,
     eligible_permission_sets, expand_action_patterns, select_interactive_permission_set,
     select_service_permission_set,
 };
 pub use constants::{
     CONTEXT_INTERNAL_KEY, CONTEXT_RESOURCE_PARENTS_KEY, CONTEXT_SUBJECT_PARENTS_KEY,
-    DEFAULT_RESERVATION_TTL_SECONDS, MAX_ACTIONS_PER_RESOURCE_TYPE, MAX_AUTHN_PROVIDERS,
-    MAX_BATCH_EVALUATIONS, MAX_DESCRIPTION_LEN, MAX_EXPANDED_ACTION_REFS, MAX_IDENTIFIER_LEN,
-    MAX_PERMISSION_ACTION_REFS, MAX_PERMISSION_ID_LEN, MAX_PERMISSIONS, MAX_POLICY_LINKS,
-    MAX_PUBLIC_SAFE_INTEGER, MAX_RESERVATION_TTL_SECONDS, MAX_RESOURCE_TYPES, MAX_ROLE_ACTION_REFS,
-    MAX_ROLE_ENTRY_SCOPES, MAX_ROLE_PERMISSION_REFS, MAX_ROLES, MAX_SCOPE_MAPPING_INCLUDES,
-    MAX_SCOPE_MAPPING_PERMISSIONS, MAX_SCOPE_MAPPINGS, MAX_STEP_UP_RULES,
+    MAX_ACTIONS_PER_RESOURCE_TYPE, MAX_AUTHN_PROVIDERS, MAX_BATCH_EVALUATIONS, MAX_DESCRIPTION_LEN,
+    MAX_EXPANDED_ACTION_REFS, MAX_IDENTIFIER_LEN, MAX_PERMISSION_ACTION_REFS,
+    MAX_PERMISSION_ID_LEN, MAX_PERMISSIONS, MAX_POLICY_LINKS, MAX_RESOURCE_TYPES,
+    MAX_ROLE_ACTION_REFS, MAX_ROLE_ENTRY_SCOPES, MAX_ROLE_PERMISSION_REFS, MAX_ROLES,
+    MAX_SCOPE_MAPPING_INCLUDES, MAX_SCOPE_MAPPING_PERMISSIONS, MAX_SCOPE_MAPPINGS,
+    MAX_STEP_UP_RULES,
 };
 pub use control_plane::{
     CreatePermissionRequest, CreateResourceTypeRequest, CreateRoleRequest,
@@ -55,9 +53,7 @@ pub use control_plane::{
 };
 pub use error::ValidationError;
 pub use evaluation::{
-    ApiAction, ApiBatchEvaluationRequest, ApiBatchEvaluationResponse, ApiContext,
-    ApiEvaluationRequest, ApiEvaluationResponse, ApiResource, ApiResponseContext, ApiSubject,
-    BatchEvaluationRequest, BatchEvaluationResponse, Context, DecisionContext,
+    BatchEvaluationRequest, BatchEvaluationResponse, Context, DecisionContext, DenySource,
     EvaluationProperties, EvaluationRequest, EvaluationResponse, Resource, Subject, SubjectType,
 };
 pub use identity::{
@@ -67,6 +63,6 @@ pub use identity::{
     AccessProfileSessionReference, AccessProfileSessionReferenceError, FineGrainedScopes,
     GroupMembership, JwtContext, MAX_ACCESS_ASSIGNMENT_DURATION_SECONDS,
     MAX_ACCESS_ASSIGNMENT_EXPLANATION_BYTES, MIN_ACCESS_ASSIGNMENT_DURATION_SECONDS, OrgMembership,
-    ResourceSelection, RoleAssignment, RoleScope, SessionContext, TokenContext, TokenScopeConfig,
+    ResourceSelection, RoleAssignment, RoleScope, SessionContext, TokenContext, StoredTokenScope, TokenScopeConfig,
     TokenScopeType, TokenSubjectBinding,
 };

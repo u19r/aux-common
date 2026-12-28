@@ -1,4 +1,4 @@
-use std::{borrow::Borrow, hash::Hash, ops::Deref, sync::atomic::Ordering, time::Duration};
+use std::{borrow::Borrow, hash::Hash, ops::Deref, time::Duration};
 
 use tracing::warn;
 
@@ -226,10 +226,7 @@ where
             EntryState::Stale(entry) => match self.loader.fetch_and_store(key).await {
                 Ok(value) => Ok(value),
                 Err(_) if self.loader.core.is_current_entry(key, &entry) => {
-                    self.loader
-                        .core
-                        .refresh_errors()
-                        .fetch_add(1, Ordering::Relaxed);
+                    self.loader.core.record_refresh_error();
                     warn!("cache_fetch_failed_serving_stale");
                     Ok(Some(entry.value().clone()))
                 }
@@ -279,7 +276,6 @@ where
         runtime: &tokio::runtime::Handle,
     ) {
         let loader = self.loader.clone();
-        let refresh_errors = self.loader.core.refresh_errors();
         let refresh_guard = RefreshGuard(entry.clone());
         let build = || {
             let refresh_key = key.clone();
@@ -289,7 +285,7 @@ where
                     .await
                     .is_err()
                 {
-                    refresh_errors.fetch_add(1, Ordering::Relaxed);
+                    loader.core.record_refresh_error();
                     warn!("cache_refresh_failed");
                 }
                 drop(refresh_guard);
@@ -304,10 +300,7 @@ where
                 entry.install_refresh_handle(handle);
             }
             Err(_) => {
-                self.loader
-                    .core
-                    .refresh_errors()
-                    .fetch_add(1, Ordering::Relaxed);
+                self.loader.core.record_refresh_error();
             }
         }
     }

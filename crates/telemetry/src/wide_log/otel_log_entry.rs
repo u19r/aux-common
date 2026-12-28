@@ -67,7 +67,16 @@ pub(crate) fn encode_otel_log_entry(
     let trace_id = attributes.value_as_string(FIELD_TRACE_ID);
     let span_id = attributes.value_as_string(FIELD_SPAN_ID);
     let trace_flags = attributes.value_as_string(FIELD_TRACE_FLAGS);
-    let message = entry.name.to_string();
+    let message = match entry.span_name {
+        Some(name) => name.to_owned(),
+        None => entry
+            .events
+            .first()
+            .and_then(|event| event.fields.value_as_string("message"))
+            .or_else(|| attributes.value_as_string("operation_name"))
+            .or_else(|| attributes.value_as_string("feature"))
+            .unwrap_or_else(|| severity_text.to_owned()),
+    };
     let RootLogEntry { events, spans, .. } = entry;
     let body = LogBody {
         message,
@@ -109,23 +118,24 @@ fn collect_event_errors(events: &[SpanEvent]) -> Vec<Value> {
 
 fn attributes_from_root(root: &RootLogEntry, errors: Vec<Value>) -> SpanFields {
     let mut attributes = SpanFields::default();
-    for (key, value) in root.fields.iter() {
-        if key == "errors" {
+    let fields = match (root.span_name, root.events.first()) {
+        (None, Some(event)) => &event.fields,
+        _ => &root.fields,
+    };
+    for (key, value) in fields.iter() {
+        if matches!(key.as_str(), "errors" | "message" | "target" | "name") {
             continue;
         }
         attributes.insert_value(key.clone(), value.clone());
     }
 
-    if !root.fields.contains_key("target") {
-        attributes.insert_str("target", root.target);
+    if let Some(name) = root.span_name {
+        attributes.insert_str("name", name);
     }
-    if !root.fields.contains_key("name") {
-        attributes.insert_str("name", root.name);
-    }
-    if !root.fields.contains_key("level") {
+    if !fields.contains_key("level") {
         attributes.insert_str("level", root.level.as_str());
     }
-    if !root.fields.contains_key("duration_ms") {
+    if root.span_name.is_some() && !fields.contains_key("duration_ms") {
         attributes.insert_value("duration_ms", Value::from(root.duration_ms));
     }
 

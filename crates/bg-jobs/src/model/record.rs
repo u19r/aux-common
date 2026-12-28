@@ -184,6 +184,9 @@ pub struct JobRecordV1 {
     pub retention_deadline: Timestamp,
     pub deduplication: Option<Deduplication>,
     pub revision: u64,
+    /// Executions that started after a death, since one last succeeded. Only a
+    /// configured controller starts again by itself.
+    pub restarts: u32,
 }
 
 impl fmt::Debug for JobRecordV1 {
@@ -214,6 +217,7 @@ impl fmt::Debug for JobRecordV1 {
             .field("retention_deadline", &self.retention_deadline)
             .field("deduplication", &self.deduplication)
             .field("revision", &self.revision)
+            .field("restarts", &self.restarts)
             .finish()
     }
 }

@@ -24,8 +24,8 @@ pub(super) const ALL_COMMAND_FAMILIES: [&str; 15] = [
     "StoreExpire",
 ];
 
-pub(super) const OPERATION_VERSION: u8 = 4;
-pub(super) const ROUTE_VERSION: u8 = 4;
+pub(super) const OPERATION_VERSION: u8 = 1;
+pub(super) const ROUTE_VERSION: u8 = 1;
 pub(super) const FAULT_VERSION: u8 = 1;
 pub(super) const ROUTE_COMPONENT: &[u8] = b"connector-routes";
 pub(super) const FAULT_COMPONENT: &[u8] = b"connector-fault";

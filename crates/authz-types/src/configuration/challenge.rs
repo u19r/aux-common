@@ -1,12 +1,12 @@
 //! Challenge metadata returned when step-up authentication is required.
 
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::AcrLevel;
 
 /// Specific challenge a client must complete to satisfy step-up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ChallengeType {
     Mfa,
@@ -70,59 +70,75 @@ impl ChallengeType {
 }
 
 /// Challenge details carried in authorization responses.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[schema(example = json!({
-    "challenge_type": "mfa",
-    "triggered_by_rule": "rule_mfa_sensitive",
-    "required_acr": "multi_factor",
-    "message": "Multi-factor authentication required",
-    "alternatives": ["fido2", "totp"],
-    "challenge_url": "https://app.example.com/step-up",
-    "expires_in_seconds": 300,
-    "www_authenticate": "Bearer error=\"insufficient_authentication\""
-}))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(example = json!({
+        "challenge_type": "mfa",
+        "triggered_by_rule": "rule_mfa_sensitive",
+        "required_acr": "multi_factor",
+        "message": "Multi-factor authentication required",
+        "alternatives": ["fido2", "totp"],
+        "challenge_url": "https://app.example.com/step-up",
+        "expires_in_seconds": 300,
+        "www_authenticate": "Bearer error=\"insufficient_authentication\""
+    })))]
 pub struct AuthzChallenge {
     /// Primary challenge type requested.
-    #[schema(value_type = String, example = "mfa")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, example = "mfa"))]
     pub challenge_type: ChallengeType,
     /// ID of the rule that triggered the challenge.
-    #[schema(min_length = 1, max_length = 58, example = "rule_mfa_sensitive")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(min_length = 1, max_length = 58, example = "rule_mfa_sensitive")
+    )]
     pub triggered_by_rule: String,
     /// Required ACR to satisfy.
-    #[schema(value_type = String, example = "multi_factor")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, example = "multi_factor"))]
     pub required_acr: AcrLevel,
     /// Human-readable message for clients.
-    #[schema(
-        min_length = 1,
-        max_length = 500,
-        example = "Multi-factor authentication required"
+    #[cfg_attr(
+        feature = "openapi",
+        schema(
+            min_length = 1,
+            max_length = 500,
+            example = "Multi-factor authentication required"
+        )
     )]
     pub message: String,
     /// Alternative challenge types that would also satisfy the rule.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schema(max_items = 10)]
+    #[cfg_attr(feature = "openapi", schema(max_items = 10))]
     pub alternatives: Vec<ChallengeType>,
     /// Optional URL to complete the challenge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(
-        nullable = true,
-        min_length = 8,
-        max_length = 2048,
-        example = "https://app.example.com/step-up"
+    #[cfg_attr(
+        feature = "openapi",
+        schema(
+            nullable = true,
+            min_length = 8,
+            max_length = 2048,
+            example = "https://app.example.com/step-up"
+        )
     )]
     pub challenge_url: Option<String>,
     /// Optional expiration window (seconds) for the challenge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = true, minimum = 1, example = 300)]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(nullable = true, minimum = 1, example = 300)
+    )]
     pub expires_in_seconds: Option<u64>,
     /// RFC 9470 compatible `WWW-Authenticate` value suggested for resource
     /// servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(
-        nullable = true,
-        min_length = 1,
-        max_length = 1024,
-        example = "Bearer error=\"insufficient_authentication\""
+    #[cfg_attr(
+        feature = "openapi",
+        schema(
+            nullable = true,
+            min_length = 1,
+            max_length = 1024,
+            example = "Bearer error=\"insufficient_authentication\""
+        )
     )]
     pub www_authenticate: Option<String>,
 }

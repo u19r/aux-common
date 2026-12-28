@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use authz_types::{EvaluationRequest, JwtContext, RoleScope, Subject};
+use authz_types::{EvaluationRequest, Subject};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -160,14 +160,6 @@ pub fn build_subject_parent_template(
                         });
                     }
                 }
-                ScopeKind::Group => {
-                    if let Some(scope_id) = assignment.scope_id.as_deref() {
-                        parents.push(ParentRef {
-                            ref_type: "group".to_string(),
-                            id: scope_id.to_string(),
-                        });
-                    }
-                }
                 ScopeKind::Tenant => {
                     parents.push(ParentRef {
                         ref_type: "tenant".to_string(),
@@ -238,7 +230,12 @@ pub fn enrich_request_with_snapshots_at(
     let now_ms = now.as_millisecond() - i64::from(now.subsec_nanosecond() % 1_000_000 < 0);
     freshness.validate("subject", subject_access.fetched_at_ms, now_ms)?;
     freshness.validate("resource", resource_access.fetched_at_ms, now_ms)?;
-    validate_resource_org_parents(&resource_access.resource_parents)?;
+    // The request carries the caller's presentation of the subject/resource.
+    // Snapshot attributes are the authority for policy and scope decisions;
+    // retaining request properties here would let a caller forge
+    // organization or public-read state.
+    let mut resource_props = resource_access.properties.clone();
+    bind_resource_org(&resource_access.resource_parents, &mut resource_props)?;
 
     // Role parents are never taken from the snapshot. Cedar role membership
     // comes only from the evaluator's covering-role set, so a snapshot role
@@ -252,45 +249,21 @@ pub fn enrich_request_with_snapshots_at(
         .collect::<Vec<_>>();
     let mut resource_parents = resource_access.resource_parents.clone();
 
-    if let Some(jwt_ctx) = request.jwt_context.as_ref()
-        && jwt_ctx.is_complete()
-    {
-        add_jwt_scope_parents(
-            jwt_ctx,
-            &request,
-            &resource_access.properties,
-            tenant_id,
-            &mut subject_parents,
-        );
-    }
-
     dedupe_parents(&mut subject_parents);
     dedupe_parents(&mut resource_parents);
 
-    let enriched_context = request
-        .context
-        .take()
-        .map(|context| context.attributes)
-        .unwrap_or_else(|| Value::Object(Map::new()));
-    // The request carries the caller's presentation of the subject/resource.
-    // Snapshot attributes are the authority for policy and scope decisions;
-    // retaining request properties here would let a caller forge org,
-    // ownership, sharing, group, or public-read state.
+    request.context.get_or_insert_with(|| authz_types::Context {
+        attributes: Value::Object(Map::new()),
+    });
     let mut subject_props = subject_access
         .subject
         .properties
         .clone()
         .unwrap_or_else(|| Value::Object(Map::new()));
-    let mut resource_props = resource_access.properties.clone();
-
-    inject_org_parent_property(&subject_parents, &mut subject_props);
-    inject_org_parent_property(&resource_parents, &mut resource_props);
+    set_subject_org_ids(&subject_parents, &resource_props, &mut subject_props);
 
     request.subject.properties = Some(subject_props);
     request.resource.properties = Some(resource_props);
-    request.context = Some(authz_types::Context {
-        attributes: enriched_context,
-    });
 
     Ok(EnrichedCedarRequest {
         request,
@@ -299,100 +272,55 @@ pub fn enrich_request_with_snapshots_at(
     })
 }
 
-fn add_jwt_scope_parents(
-    jwt_ctx: &JwtContext,
-    request: &EvaluationRequest,
-    resource_properties: &Value,
-    tenant_id: &str,
-    subject_parents: &mut Vec<ParentRef>,
-) {
-    for role in &jwt_ctx.roles {
-        if !jwt_role_scope_applies(&role.scope, request, resource_properties) {
-            continue;
-        }
-        match &role.scope {
-            RoleScope::Global => {
-                subject_parents.push(ParentRef {
-                    ref_type: "tenant".to_string(),
-                    id: tenant_id.to_string(),
-                });
-            }
-            RoleScope::Org { org_id } => {
-                subject_parents.push(ParentRef {
-                    ref_type: "org".to_string(),
-                    id: org_id.clone(),
-                });
-            }
-            RoleScope::Resource { .. } | RoleScope::Group { .. } => {}
-        }
-    }
-}
-
 /// Parent types are canonicalized when they become Cedar entity types, so
 /// compare in that form: `role`, `Role`, and `_role` all name `Authz::Role`.
 fn is_role_parent(parent: &ParentRef) -> bool {
     authz_cedar::to_pascal_case(&parent.ref_type) == "Role"
 }
 
-fn jwt_role_scope_applies(
-    scope: &RoleScope,
-    request: &EvaluationRequest,
-    resource_properties: &Value,
-) -> bool {
-    match scope {
-        RoleScope::Global => true,
-        RoleScope::Org { org_id } => {
-            resource_properties
-                .as_object()
-                .and_then(|properties| properties.get("org_id"))
-                .and_then(Value::as_str)
-                == Some(org_id.as_str())
-        }
-        RoleScope::Resource {
-            resource_type,
-            resource_id,
-        } => {
-            resource_type == &request.resource.resource_type && resource_id == &request.resource.id
-        }
-        RoleScope::Group { .. } => false,
-    }
+fn is_org_parent(parent: &ParentRef) -> bool {
+    parent.ref_type.eq_ignore_ascii_case("org")
 }
 
-fn inject_org_parent_property(parents: &[ParentRef], properties: &mut Value) {
-    let mut org_id = None;
-    for parent in parents
+/// Gives the resource the organization its relationships name. A resource has
+/// one owning organization, so parents that disagree are refused.
+fn bind_resource_org(parents: &[ParentRef], properties: &mut Value) -> AuthzRuntimeResult<()> {
+    let mut org_ids = parents
         .iter()
-        .filter(|parent| parent.ref_type.eq_ignore_ascii_case("org"))
-    {
-        if let Some(existing) = org_id
-            && existing != parent.id.as_str()
-        {
-            return;
-        }
-        org_id = Some(parent.id.as_str());
-    }
-    let Some(org_id) = org_id else {
-        return;
+        .filter(|parent| is_org_parent(parent))
+        .map(|parent| parent.id.as_str());
+    let Some(org_id) = org_ids.next() else {
+        return Ok(());
     };
+    if org_ids.any(|other| other != org_id) {
+        return Err(AuthzRuntimeError::ConflictingResourceOrgParents);
+    }
     if let Value::Object(map) = properties {
         map.insert("org_id".to_string(), Value::String(org_id.to_string()));
     }
+    Ok(())
 }
 
-fn validate_resource_org_parents(parents: &[ParentRef]) -> AuthzRuntimeResult<()> {
-    let mut org_id = None;
-    for parent in parents
-        .iter()
-        .filter(|parent| parent.ref_type.eq_ignore_ascii_case("org"))
-    {
-        if let Some(existing) = org_id
-            && existing != parent.id.as_str()
-        {
-            return Err(AuthzRuntimeError::ConflictingResourceOrgParents);
-        }
-        org_id = Some(parent.id.as_str());
-    }
-    Ok(())
+/// Gives the subject the organization of the requested resource, when the
+/// subject belongs to it. A person can belong to any number of organizations;
+/// the others cannot affect this decision, so they stay out of the policy
+/// input.
+fn set_subject_org_ids(parents: &[ParentRef], resource_properties: &Value, properties: &mut Value) {
+    let Value::Object(map) = properties else {
+        return;
+    };
+    let shared_org = resource_properties
+        .get("org_id")
+        .and_then(Value::as_str)
+        .filter(|org_id| {
+            parents
+                .iter()
+                .any(|parent| is_org_parent(parent) && parent.id == **org_id)
+        });
+    match shared_org {
+        Some(org_id) => map.insert("org_ids".to_string(), Value::Array(vec![Value::String(org_id.to_owned())])),
+        None => map.remove("org_ids"),
+    };
 }
 
 fn dedupe_parents(parents: &mut Vec<ParentRef>) {

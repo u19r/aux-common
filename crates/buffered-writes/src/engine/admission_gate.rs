@@ -91,6 +91,15 @@ impl AdmissionGate {
             .collect()
     }
 
+    pub(super) fn has_unknown_admissions(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dispatches
+            .values()
+            .any(|dispatch| dispatch.unknown)
+    }
+
     pub(super) fn unresolved_ids(&self) -> Vec<OperationId> {
         self.state
             .lock()
@@ -133,14 +142,22 @@ impl AdmissionGate {
     }
 
     pub(super) async fn wait_mutations_idle(&self) {
+        let is_idle = || {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .active_mutations
+                == 0
+        };
+        if is_idle() {
+            return;
+        }
         let waiter = self.changes.subscribe();
         poll_fn(|context| {
+            // Check again after subscribing to cover the last mutation
+            // finishing between the initial check and registration.
             waiter.register(context.waker());
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.active_mutations == 0 {
+            if is_idle() {
                 Poll::Ready(())
             } else {
                 Poll::Pending

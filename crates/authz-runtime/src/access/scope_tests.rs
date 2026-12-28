@@ -6,7 +6,6 @@ use crate::{EffectiveRoleAssignment, ScopeKind, classify_scope, role_assignment_
 fn classify_scope_supports_known_values_case_insensitively() {
     assert_eq!(classify_scope("tenant"), ScopeKind::Tenant);
     assert_eq!(classify_scope("ORG"), ScopeKind::Org);
-    assert_eq!(classify_scope(" Group "), ScopeKind::Group);
     assert_eq!(
         classify_scope("RESOURCE:Document"),
         ScopeKind::Resource {
@@ -49,7 +48,6 @@ fn same_scope_kind(left: ScopeKind<'_>, right: ScopeKind<'_>) -> bool {
     match (left, right) {
         (ScopeKind::Tenant, ScopeKind::Tenant)
         | (ScopeKind::Org, ScopeKind::Org)
-        | (ScopeKind::Group, ScopeKind::Group)
         | (ScopeKind::Other, ScopeKind::Other) => true,
         (
             ScopeKind::Resource {
@@ -107,7 +105,7 @@ proptest! {
             ScopeKind::Resource { resource_type: None } => {
                 prop_assert!(suffix.is_empty());
             }
-            ScopeKind::Tenant | ScopeKind::Org | ScopeKind::Group | ScopeKind::Other => {
+            ScopeKind::Tenant | ScopeKind::Org | ScopeKind::Other => {
                 prop_assert!(false, "resource-prefixed scope escaped classification");
             }
         }

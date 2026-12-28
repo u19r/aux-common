@@ -340,6 +340,14 @@ impl TryFrom<&str> for UnverifiedElement {
     type Error = XmlSecurityError;
 
     fn try_from(xml: &str) -> Result<Self, Self::Error> {
+        xml.parse()
+    }
+}
+
+impl std::str::FromStr for UnverifiedElement {
+    type Err = XmlSecurityError;
+
+    fn from_str(xml: &str) -> Result<Self, Self::Err> {
         Self::parse_unverified(xml)
     }
 }

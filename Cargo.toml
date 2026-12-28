@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["crates/quickjs"]
 
 [workspace.package]
-rust-version = "1.100.0"
+rust-version = "1.101.0"
 edition = "2024"
 repository = "https://github.com/u19r/aux-common"
 readme = "README.md"
@@ -26,7 +26,7 @@ bg-jobs = { path = "crates/bg-jobs", version = "0.2.0" }
 bg-jobs-aws = { path = "crates/bg-jobs-aws" }
 bg-jobs-http = { path = "crates/bg-jobs-http" }
 buffered-writes = { path = "crates/buffered-writes" }
-curve25519-dalek = { version = "5.0.0", default-features = false }
+curve25519-dalek = { version = "5.1.0", default-features = false }
 http-request = { path = "crates/http-request" }
 jsonwebtoken = { version = "12.0.0", default-features = false }
 lru-ttl-cache = { path = "crates/lru-ttl-cache" }
@@ -45,6 +45,7 @@ base64 = "0.23.1"
 bytes = "1.12.2"
 cedar-policy = "=4.15.0"
 ciborium = "0.2.2"
+compact_str = "0.9.1"
 cpu-time = "1.0.0"
 cucumber = "0.23.0"
 data-encoding = "2.11.1"
@@ -86,10 +87,11 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "rustls",
     "stream",
 ] }
+rsa = { version = "0.10.0", default-features = false, features = ["pkcs1v15"] }
 rustix = { version = "1.1.6", features = ["time"] }
 schemars = "1.2.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.1"
 sha3 = "0.12.0"
 signature = "3.0.0"
@@ -106,7 +108,7 @@ tracing-subscriber = { version = "0.3.23", features = [
     "json",
 ] }
 typed-builder = "0.23.2"
-url = "2.5.8"
+url = "2.5.9"
 utoipa = { version = "6.0.0", features = ["jiff_0_2", "uuid"] }
 uuid = "1.29.3"
 x509-parser = "0.18.1"
@@ -115,7 +117,7 @@ zeroize = "1.9.2"
 
 # Match Wasmtime's binary-format generation to avoid duplicate parser/encoder stacks.
 wasmparser = "=0.261.0"
-wasmtime = { version = "=50.0.2", default-features = false, features = ["runtime", "std"] }
+wasmtime = { version = "=52.0.1", default-features = false, features = ["runtime", "std"] }
 wat = "=1.261.0"
 
 [workspace.lints.clippy]

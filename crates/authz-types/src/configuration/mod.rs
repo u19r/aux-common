@@ -33,11 +33,7 @@ pub use permission_set::{
     eligible_permission_sets, select_interactive_permission_set, select_service_permission_set,
 };
 pub use resource_type::{ActionDefinition, ResourceType, ResourceTypeId};
-pub use role::{
-    Role, RoleActionLimit, RoleActionRef, RoleId, RoleLimitAmount, RoleLimitCountScope,
-    RoleLimitCountSource, RoleLimitEnforcementMode, RoleLimitKey, RoleLimitReservationTtlSeconds,
-    RoleLimitThresholds, RoleLimitUnit, RolePermission,
-};
+pub use role::{Role, RoleActionRef, RoleId, RolePermission};
 pub use scope::Scope;
 pub use scope_mapping::ScopeMappingEntry;
 pub use step_up::{AcrLevel, StepUpConfig, StepUpRule};
@@ -52,7 +48,5 @@ mod permission_set_tests;
 mod permission_tests;
 #[cfg(test)]
 mod resource_type_tests;
-#[cfg(test)]
-mod role_tests;
 #[cfg(test)]
 mod step_up_tests;

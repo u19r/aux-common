@@ -14,10 +14,12 @@ Schema/protocol numbers and deliberately fixed test fixtures are outside this ca
 | --- | --- |
 | [.cargo/config.toml](.cargo/config.toml) | `tools.mold.version` |
 | [.github/workflows/ci.yml](.github/workflows/ci.yml) | `actions.actions_cache.revision`<br>`actions.actions_cache.version`<br>`actions.actions_checkout.revision`<br>`actions.actions_checkout.version`<br>`lock.tools.wasi_sdk.arm64.sha256`<br>`tools.mold.version`<br>`tools.rust.version`<br>`tools.wasi_sdk.version` |
+| [.tool-versions](.tool-versions) | `tools.node.version` |
 | [Cargo.toml](Cargo.toml) | `tools.rust.version` |
-| [crates/buffered-writes/deployments/persistent-host.Dockerfile](crates/buffered-writes/deployments/persistent-host.Dockerfile) | `images.debian_runtime.reference`<br>`images.rust_builder.reference`<br>`tools.mold.version` |
+| [crates/buffered-writes/deployments/persistent-host.Dockerfile](crates/buffered-writes/deployments/persistent-host.Dockerfile) | `images.debian_runtime.reference`<br>`images.rust_builder.reference`<br>`tools.mold.version`<br>`tools.rust.version` |
 | [crates/quickjs/Cargo.toml](crates/quickjs/Cargo.toml) | `tools.rust.version` |
 | [crates/quickjs/rust-toolchain.toml](crates/quickjs/rust-toolchain.toml) | `tools.rust.version` |
+| [fuzz/Cargo.toml](fuzz/Cargo.toml) | `tools.rust.version` |
 | [justfile](justfile) | `tools.rustfmt.version` |
 | [rust-toolchain.toml](rust-toolchain.toml) | `tools.rust.version` |
 | [scripts/build-quickjs-wasm.sh](scripts/build-quickjs-wasm.sh) | `tools.rust.version`<br>`tools.wasi_clang.version`<br>`tools.wasi_sdk.version` |

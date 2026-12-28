@@ -74,6 +74,26 @@ pub struct DecodedKeyRef<'a> {
     pub components: Vec<&'a [u8]>,
 }
 
+impl Namespace {
+    /// The bytes that every key of this namespace starts with, and no key of
+    /// another one: a store that serves several owners can hold each of them
+    /// to its own namespace.
+    pub fn store_key_prefix(&self) -> Vec<u8> {
+        let name = self.as_bytes();
+        let mut prefix = Vec::with_capacity(1 + NAMESPACE_LENGTH_BYTES + name.len());
+        push_namespace(&mut prefix, self);
+        prefix
+    }
+}
+
+/// A namespace holds at most `MAX_NAMESPACE_BYTES`, so its length fits.
+fn push_namespace(encoded: &mut Vec<u8>, namespace: &Namespace) {
+    let length = namespace.as_bytes().len() as u32;
+    encoded.push(KEY_VERSION);
+    encoded.extend_from_slice(&length.to_be_bytes());
+    encoded.extend_from_slice(namespace.as_bytes());
+}
+
 /// Canonical collision-free key codec.
 pub struct KeyCodec;
 
@@ -95,8 +115,6 @@ impl KeyCodec {
                 .and_then(|total| total.checked_add(component.len()))
                 .ok_or(StoreDataError::LengthOverflow)
         })?;
-        let namespace_length = u32::try_from(namespace.as_bytes().len())
-            .map_err(|_| StoreDataError::LengthOverflow)?;
         let capacity = NAMESPACE_LENGTH_BYTES
             .checked_add(1)
             .and_then(|total| total.checked_add(namespace.as_bytes().len()))
@@ -104,9 +122,7 @@ impl KeyCodec {
             .and_then(|total| total.checked_add(component_bytes))
             .ok_or(StoreDataError::LengthOverflow)?;
         let mut encoded = Vec::with_capacity(capacity);
-        encoded.push(KEY_VERSION);
-        encoded.extend_from_slice(&namespace_length.to_be_bytes());
-        encoded.extend_from_slice(namespace.as_bytes());
+        push_namespace(&mut encoded, namespace);
         encoded.push(tag.as_byte());
         for component in components {
             let length = component.len() as u32;

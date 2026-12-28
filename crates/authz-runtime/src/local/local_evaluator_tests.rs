@@ -32,15 +32,21 @@ fn prepare_legacy_internal_context(
         &input.trusted_context,
         &input.request.subject,
         &input.subject_access.subject_parents,
+        now,
     );
     let internal = crate::local::build_internal_context_at(&crate::local::InternalContextInput {
         runtime,
         request: &input.request,
-        effective_permissions: &scoped.permissions,
+        token_permissions: &scoped.permissions,
         token_ctx: input.trusted_context.token_context(),
+        includes_role_actions: input
+            .trusted_context
+            .token_context()
+            .is_none_or(TokenContext::is_full_access),
         assignments: &assignments,
         resource_scoped_roles: &crate::RoleBits::default(),
         session_ctx: input.trusted_context.session_context(),
+        is_public_read_allowed: false,
         purpose: EvaluationPurpose::Action,
         now,
     });
@@ -92,16 +98,22 @@ fn prepare_typed_internal_context(
         &input.trusted_context,
         &input.request.subject,
         &input.subject_access.subject_parents,
+        now,
     );
     let internal =
         crate::local::build_cedar_internal_context_at(&crate::local::InternalContextInput {
             runtime,
             request: &input.request,
-            effective_permissions: &scoped.permissions,
+            token_permissions: &scoped.permissions,
             token_ctx: input.trusted_context.token_context(),
+            includes_role_actions: input
+                .trusted_context
+                .token_context()
+                .is_none_or(TokenContext::is_full_access),
             assignments: &assignments,
             resource_scoped_roles: &crate::RoleBits::default(),
             session_ctx: input.trusted_context.session_context(),
+            is_public_read_allowed: false,
             purpose: EvaluationPurpose::Action,
             now,
         })
@@ -587,91 +599,24 @@ fn effective_assignments_filter_expired_entries_at_supplied_clock() {
 }
 
 #[test]
-fn incomplete_jwt_context_cannot_grant_role_permissions() {
+fn given_a_token_role_without_a_stored_grant_when_resolving_permissions_then_no_role_matches() {
     let runtime = runtime_with_read_role();
-    let subject = Subject::user("user_1");
-    let request = EvaluationRequest {
-        subject: subject.clone(),
-        resource: Resource::new("document", "doc_1"),
-        action: Action::new("read"),
-        context: None,
-        jwt_context: Some(JwtContext {
-            roles: vec![RoleAssignment {
-                role_id: "reader".to_string(),
-                scope: RoleScope::Global,
-            }],
-            roles_complete: false,
-            claims_complete: true,
-            ..JwtContext::default()
-        }),
-        session_context: None,
-        token_context: None,
-    };
-
-    let scoped = permissions_for_request_bits(
-        &runtime,
-        &[],
-        &request,
-        &TrustedAuthorizationContext::default(),
-        &subject,
-        &[],
-    );
-    let decision = action_policy_decision_bits(
-        &runtime,
-        "document",
-        "read",
-        &scoped.permissions,
-        &scoped.checked_roles,
-        true,
-    );
-
-    assert_eq!(decision, ActionPolicyDecision::NoPolicyAllow);
-}
-
-#[test]
-fn complete_jwt_context_can_grant_role_permissions() {
-    let runtime = runtime_with_read_role();
-    let subject = Subject::user("user_1");
-    let request = EvaluationRequest {
-        subject: subject.clone(),
-        resource: Resource::new("document", "doc_1"),
-        action: Action::new("read"),
-        context: None,
-        jwt_context: Some(JwtContext::complete(
-            Vec::new(),
-            Vec::new(),
-            vec![RoleAssignment {
-                role_id: "reader".to_string(),
-                scope: RoleScope::Global,
-            }],
-        )),
-        session_context: None,
-        token_context: None,
-    };
-
-    let scoped = permissions_for_request_bits(
-        &runtime,
-        &[],
-        &request,
-        &TrustedAuthorizationContext::from_validated_parts(
-            &subject,
-            request.jwt_context.clone(),
-            None,
-            None,
-        ),
-        &subject,
-        &[],
-    );
-    let decision = action_policy_decision_bits(
-        &runtime,
-        "document",
-        "read",
-        &scoped.permissions,
-        &scoped.checked_roles,
-        true,
-    );
-
-    assert_eq!(decision, ActionPolicyDecision::AllowMatched);
+    let input = reader_input("read", 1);
+    let subject = &input.request.subject;
+    for roles_complete in [false, true] {
+        let mut claims = JwtContext::complete(Vec::new(), Vec::new(), vec![RoleAssignment {
+            role_id: "reader".into(),
+            scope: RoleScope::Global,
+        }]);
+        claims.roles_complete = roles_complete;
+        let trusted = TrustedAuthorizationContext::from_validated_parts(subject, Some(claims), None, None);
+        let scoped = permissions_for_request_bits(
+            &runtime, &[], &input.request, &trusted, subject, &[], Timestamp::now(),
+        );
+        assert_eq!(action_policy_decision_bits(
+            &runtime, "document", "read", &scoped.permissions, &scoped.candidate_roles, true,
+        ), ActionPolicyDecision::NoPolicyAllow);
+    }
 }
 
 #[test]
@@ -728,61 +673,33 @@ fn local_evaluator_ignores_wire_jwt_context_without_trusted_context() {
 }
 
 #[test]
-fn local_evaluator_accepts_jwt_only_when_context_is_explicitly_trusted() {
+fn given_a_complete_token_when_a_temporary_group_grant_ends_then_the_same_token_stops_working() {
     let evaluator = LocalAuthzEvaluator::new(runtime_with_read_role());
-    let now = Timestamp::from_second(1_000).expect("timestamp");
-    let jwt_context = JwtContext::complete(
-        Vec::new(),
-        Vec::new(),
-        vec![RoleAssignment {
-            role_id: "reader".to_string(),
-            scope: RoleScope::Global,
-        }],
+    let mut input = reader_input("read", 1);
+    let expiry = Timestamp::from_second(1_000).expect("expiry");
+    let claim = RoleAssignment { role_id: "reader".into(), scope: RoleScope::Global };
+    input.trusted_context = TrustedAuthorizationContext::from_validated_parts(
+        &input.request.subject,
+        Some(JwtContext::complete(Vec::new(), Vec::new(), vec![claim])),
+        None,
+        None,
     );
-    let response = evaluator
-        .evaluate_at(
-            LocalEvaluationInput {
-                tenant_id: "tenant_1".to_string(),
-                request: EvaluationRequest {
-                    subject: Subject::user("user_1"),
-                    resource: Resource::new("document", "doc_1"),
-                    action: Action::new("read"),
-                    context: None,
-                    jwt_context: None,
-                    session_context: None,
-                    token_context: None,
-                },
-                trusted_context: TrustedAuthorizationContext::from_validated_parts(
-                    &Subject::user("user_1"),
-                    Some(jwt_context),
-                    None,
-                    None,
-                ),
-                subject_access: SubjectAccessSnapshot {
-                    tenant_id: "tenant_1".to_string(),
-                    subject: Subject::user("user_1"),
-                    assignments: Vec::new(),
-                    subject_parents: Vec::new(),
-                    resource_scopes: HashMap::new(),
-                    fetched_at_ms: 1,
-                },
-                resource_access: ResourceAccessSnapshot {
-                    tenant_id: "tenant_1".to_string(),
-                    resource_type: "document".to_string(),
-                    resource_id: "doc_1".to_string(),
-                    properties: json!({}),
-                    resource_parents: Vec::new(),
-                    fetched_at_ms: 1,
-                },
-            },
-            now,
-        )
-        .expect("evaluation");
+    input.subject_access.subject_parents = vec![parent("group", "group_1")];
+    input.subject_access.assignments = vec![EffectiveRoleAssignment {
+        expires_at: Some(expiry),
+        ..role_assignment("reader", "group_1", Some("tenant"), None)
+    }];
 
-    assert!(
-        response.decision,
-        "validated JWT roles should still be usable"
-    );
+    let before = expiry - jiff::SignedDuration::from_secs(1);
+    assert!(evaluator.evaluate_at(input.clone(), before).unwrap().decision);
+    assert!(!evaluator.evaluate_at(input.clone(), expiry).unwrap().decision);
+
+    input.subject_access.assignments.clear();
+    let revoked = evaluator.evaluate_at(input, before).unwrap();
+    assert!(!revoked.decision);
+    let context = revoked.context.expect("denial context");
+    assert_eq!(context.reason.as_deref(), Some("no_policy_allow"));
+    assert_eq!(context.candidate_roles, Some(vec![]));
 }
 
 #[test]
@@ -1219,6 +1136,7 @@ fn given_role_subject_assignment_for_foreign_principal_when_scoping_then_denies(
         &TrustedAuthorizationContext::default(),
         &request.subject,
         &[],
+        Timestamp::now(),
     );
 
     assert!(!scoped.permissions.contains(0));
@@ -1324,7 +1242,6 @@ fn given_foreign_group_assignment_without_parent_when_evaluating_then_denies() {
 #[test]
 fn public_resource_does_not_allow_undeclared_read_action() {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -1626,11 +1543,13 @@ fn given_session_context_when_building_internal_context_then_preserves_trusted_a
         crate::local::build_cedar_internal_context_at(&crate::local::InternalContextInput {
             runtime: &runtime,
             request: &request,
-            effective_permissions: &crate::PermissionBits::default(),
+            token_permissions: &crate::PermissionBits::default(),
             token_ctx: None,
+            includes_role_actions: true,
             assignments: &[],
             resource_scoped_roles: &crate::RoleBits::default(),
             session_ctx: Some(&session),
+            is_public_read_allowed: false,
             purpose: EvaluationPurpose::Action,
             now: Timestamp::from_second(1_000).expect("timestamp"),
         })
@@ -1849,85 +1768,6 @@ fn given_resource_scoped_snapshot_when_enriching_then_does_not_copy_resource_org
 }
 
 #[test]
-fn given_trusted_jwt_org_and_resource_roles_when_enriching_then_adds_only_scope_parents() {
-    // Given trusted JWT roles covering this resource's authoritative
-    // organization and id.
-    let subject = Subject::user("user_1");
-    let jwt_context = JwtContext::complete(
-        Vec::new(),
-        Vec::new(),
-        vec![
-            RoleAssignment {
-                role_id: "org_reader".to_string(),
-                scope: RoleScope::Org {
-                    org_id: "org_1".to_string(),
-                },
-            },
-            RoleAssignment {
-                role_id: "document_reader".to_string(),
-                scope: RoleScope::Resource {
-                    resource_type: "document".to_string(),
-                    resource_id: "doc_1".to_string(),
-                },
-            },
-            RoleAssignment {
-                role_id: "group_reader".to_string(),
-                scope: RoleScope::Group {
-                    group_id: "group_1".to_string(),
-                },
-            },
-        ],
-    );
-    let request = EvaluationRequest {
-        subject: subject.clone(),
-        resource: Resource::new("document", "doc_1"),
-        action: Action::new("read"),
-        context: None,
-        jwt_context: None,
-        session_context: None,
-        token_context: None,
-    };
-    let subject_access = SubjectAccessSnapshot {
-        tenant_id: "tenant_1".to_string(),
-        subject: subject.clone(),
-        assignments: Vec::new(),
-        subject_parents: Vec::new(),
-        resource_scopes: HashMap::new(),
-        fetched_at_ms: 1,
-    };
-    let resource_access = ResourceAccessSnapshot {
-        tenant_id: "tenant_1".to_string(),
-        resource_type: "document".to_string(),
-        resource_id: "doc_1".to_string(),
-        properties: json!({"org_id": "org_1"}),
-        resource_parents: Vec::new(),
-        fetched_at_ms: 1,
-    };
-
-    // When enriching using only the explicitly trusted JWT context.
-    let enriched = crate::enrich_request_with_snapshots_at(
-        "tenant_1",
-        request,
-        &TrustedAuthorizationContext::from_validated_parts(&subject, Some(jwt_context), None, None),
-        &subject_access,
-        &resource_access,
-        Timestamp::from_second(1_000).expect("timestamp"),
-        SnapshotFreshnessPolicy::for_tests(),
-    )
-    .expect("trusted JWT role scopes should enrich");
-
-    // Then the matching org scope is a parent, while role membership is left
-    // to the evaluator's covering-role set.
-    assert!(enriched.subject_parents.contains(&parent("org", "org_1")));
-    assert!(
-        !enriched
-            .subject_parents
-            .iter()
-            .any(|parent| parent.ref_type == "role")
-    );
-}
-
-#[test]
 fn given_out_of_range_bit_index_when_setting_then_ignores_without_corruption() {
     // Given empty permission and role bitsets.
     let mut permissions = crate::PermissionBits::default();
@@ -1951,7 +1791,6 @@ fn given_out_of_range_bit_index_when_setting_then_ignores_without_corruption() {
 fn given_scope_mapping_cycle_when_resolving_token_then_unions_each_scope_once() {
     // Given a scope graph whose parent and child include one another.
     let runtime = build_runtime(ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2211,7 +2050,6 @@ fn runtime_with_org_read_role() -> EvaluationRuntime {
 
 fn runtime_with_read_role_scope(scope: Scope) -> EvaluationRuntime {
     build_runtime(ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2259,7 +2097,6 @@ fn runtime_with_read_role_scope(scope: Scope) -> EvaluationRuntime {
 
 fn runtime_with_read_role_requiring_mfa() -> EvaluationRuntime {
     build_runtime(ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2313,7 +2150,6 @@ fn runtime_with_read_role_requiring_mfa() -> EvaluationRuntime {
 
 fn runtime_with_role_read_deny() -> EvaluationRuntime {
     build_runtime(ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2347,7 +2183,6 @@ fn runtime_with_role_read_deny() -> EvaluationRuntime {
                 resource_type: "document".into(),
                 action_name: "read".into(),
                 scopes: vec![Scope::Tenant],
-                limit: None,
             }],
             assignment_policy: permanent_assignment_policy(),
         }],
@@ -2375,7 +2210,6 @@ fn runtime_with_batch_actions(count: usize) -> EvaluationRuntime {
         })
         .collect::<Vec<_>>();
     build_runtime(ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2432,7 +2266,6 @@ fn runtime_with_action_permission_catalog(permission_count: usize) -> Evaluation
         })
         .collect();
     build_runtime(ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -2486,27 +2319,8 @@ fn compiled_action_descriptor_profile() {
             &TrustedAuthorizationContext::default(),
             &request.subject,
             &[],
+            Timestamp::now(),
         );
-
-        let legacy_guard = AllocationGuard::start(
-            module_path!(),
-            "compiled_action_descriptor_profile",
-            file!(),
-            line!(),
-            Some("legacy"),
-        );
-        let legacy_started = Instant::now();
-        for _ in 0..PROFILE_ITERATIONS {
-            black_box(crate::local::legacy_action_resolution_for_profile(
-                &runtime,
-                "document",
-                "read",
-                &scoped.permissions,
-                &scoped.checked_roles,
-            ));
-        }
-        let legacy_elapsed = legacy_started.elapsed();
-        let legacy_report = legacy_guard.finish();
 
         let compiled_guard = AllocationGuard::start(
             module_path!(),
@@ -2522,17 +2336,15 @@ fn compiled_action_descriptor_profile() {
                 "document",
                 "read",
                 &scoped.permissions,
-                &scoped.checked_roles,
+                &scoped.candidate_roles,
             ));
         }
         let compiled_elapsed = compiled_started.elapsed();
         let compiled_report = compiled_guard.finish();
 
-        alloc_counter::emit_report(&legacy_report).expect("allocation report");
         alloc_counter::emit_report(&compiled_report).expect("allocation report");
         eprintln!(
-            "ac3_003|permissions={permission_count}|iterations={PROFILE_ITERATIONS}|legacy_ns={}|compiled_ns={}",
-            legacy_elapsed.as_nanos(),
+            "ac3_003|permissions={permission_count}|iterations={PROFILE_ITERATIONS}|compiled_ns={}",
             compiled_elapsed.as_nanos(),
         );
     }
@@ -2916,7 +2728,7 @@ fn token_variants_given_reused_subject_snapshot_then_each_decision_uses_current_
         resource_scopes: HashMap::new(),
         fetched_at_ms: 1,
     };
-    let evaluate = |token_context| {
+    let evaluate_with_service = |token_context, service: Option<&TokenContext>| {
         evaluator
             .evaluate_at(
                 LocalEvaluationInput {
@@ -2935,7 +2747,8 @@ fn token_variants_given_reused_subject_snapshot_then_each_decision_uses_current_
                         None,
                         None,
                         Some(token_context),
-                    ),
+                    )
+                    .with_delegated_ceiling(service),
                     subject_access: subject_access.clone(),
                     resource_access: ResourceAccessSnapshot {
                         tenant_id: "tenant_1".to_string(),
@@ -2950,6 +2763,7 @@ fn token_variants_given_reused_subject_snapshot_then_each_decision_uses_current_
             )
             .expect("token evaluation")
     };
+    let evaluate = |token_context| evaluate_with_service(token_context, None);
     let token = |token_id: &str, owner_id: &str, scopes: Vec<&str>, expires_at| TokenContext {
         token_id: token_id.to_string(),
         owner_id: owner_id.to_string(),
@@ -2985,7 +2799,7 @@ fn token_variants_given_reused_subject_snapshot_then_each_decision_uses_current_
         )
     };
     assert!(
-        evaluate(delegated).decision,
+        evaluate(delegated.clone()).decision,
         "a validated runtime credential must be able to evaluate another subject"
     );
     assert!(!evaluate(token("token_expired", "user_1", vec!["document:read"], 999)).decision);
@@ -3005,7 +2819,42 @@ fn token_variants_given_reused_subject_snapshot_then_each_decision_uses_current_
         .expect("valid fine-grained scope"),
         expires_at: Some(2_000),
     };
-    assert!(!evaluate(selected_other_resource).decision);
+    assert!(!evaluate(selected_other_resource.clone()).decision);
+
+    let profile = token("profile", "user_1", vec!["document:read"], 2_000);
+    assert!(evaluate_with_service(profile.clone(), Some(&delegated)).decision);
+    assert!(!evaluate_with_service(delegated.clone(), Some(&delegated)).decision);
+    assert!(!evaluate_with_service(profile.clone(), Some(&profile)).decision);
+    assert!(
+        !evaluate_with_service(
+            token(
+                "restricted_profile",
+                "user_1",
+                vec!["document:write"],
+                2_000
+            ),
+            Some(&delegated),
+        )
+        .decision
+    );
+    for service in [
+        TokenContext {
+            scopes: TokenScopeConfig::with_scopes(vec!["document:write".into()]).unwrap(),
+            ..delegated.clone()
+        },
+        TokenContext {
+            expires_at: Some(999),
+            ..delegated.clone()
+        },
+        TokenContext {
+            scopes: selected_other_resource.scopes,
+            ..delegated.clone()
+        },
+    ] {
+        assert!(!evaluate_with_service(profile.clone(), Some(&service)).decision);
+    }
+    // A previous service's restriction must not persist in a reused snapshot.
+    assert!(evaluate_with_service(profile, Some(&delegated)).decision);
 }
 
 #[test]
@@ -3130,7 +2979,6 @@ fn given_non_user_subject_when_bound_token_owner_matches_then_denies() {
 #[test]
 fn fine_grained_token_must_cover_the_permission_action_resource_type() {
     let runtime = build_runtime(ConfigurationModel {
-        version: 1,
         resource_types: vec![
             authz_types::ResourceType {
                 id: "alpha".into(),
@@ -3298,6 +3146,80 @@ fn given_selected_id_shared_by_two_resource_types_when_token_is_untyped_then_den
     assert!(
         typed_result.decision,
         "typed selected resources should allow the matching type"
+    );
+}
+
+#[test]
+fn given_typed_selected_resource_when_a_colliding_literal_id_is_evaluated_then_only_the_typed_resource_allows()
+ {
+    let evaluator = LocalAuthzEvaluator::new(runtime_with_read_role());
+    let input = |resource_id: &str| LocalEvaluationInput {
+        tenant_id: "tenant_1".to_string(),
+        request: EvaluationRequest {
+            subject: Subject::user("user_1"),
+            resource: Resource::new("document", resource_id),
+            action: Action::new("read"),
+            context: None,
+            jwt_context: None,
+            session_context: None,
+            token_context: None,
+        },
+        trusted_context: TrustedAuthorizationContext::from_validated_parts(
+            &Subject::user("user_1"),
+            None,
+            None,
+            Some(TokenContext {
+                token_id: "token_selection".to_string(),
+                owner_id: "user_1".to_string(),
+                subject_binding: TokenSubjectBinding::Subject,
+                scopes: TokenScopeConfig::fine_grained(FineGrainedScopes {
+                    resource_selection: ResourceSelection::Selected,
+                    selected_resources: vec!["document:doc_1".to_string()],
+                    resource_permissions: HashMap::from([(
+                        "document".to_string(),
+                        vec!["document:read".to_string()],
+                    )]),
+                    org_permissions: HashMap::new(),
+                })
+                .expect("valid fine-grained scope"),
+                expires_at: Some(2_000),
+            }),
+        ),
+        subject_access: SubjectAccessSnapshot {
+            tenant_id: "tenant_1".to_string(),
+            subject: Subject::user("user_1"),
+            assignments: vec![assignment("reader", Some("tenant"), None)],
+            subject_parents: vec![parent("role", "reader"), parent("tenant", "tenant_1")],
+            resource_scopes: HashMap::new(),
+            fetched_at_ms: 1,
+        },
+        resource_access: ResourceAccessSnapshot {
+            tenant_id: "tenant_1".to_string(),
+            resource_type: "document".to_string(),
+            resource_id: resource_id.to_string(),
+            properties: json!({}),
+            resource_parents: vec![parent("tenant", "tenant_1")],
+            fetched_at_ms: 1,
+        },
+    };
+    let evaluate = |resource_id: &str| {
+        evaluator
+            .evaluate_at(
+                input(resource_id),
+                Timestamp::from_second(1_000).expect("timestamp"),
+            )
+            .expect("evaluation")
+    };
+
+    assert!(evaluate("doc_1").decision, "the typed entry selects doc_1");
+    let colliding = evaluate("document:doc_1");
+    assert!(
+        !colliding.decision,
+        "a typed entry cannot also select the resource whose literal id it spells"
+    );
+    assert_eq!(
+        colliding.context.and_then(|context| context.reason),
+        Some("token_resource_scope".to_string())
     );
 }
 
@@ -3501,135 +3423,216 @@ fn borrowed_and_owned_local_inputs_have_identical_decisions() {
 }
 
 #[test]
-#[ignore = "P2-036 borrowed batch-input allocation and CPU receipt"]
-fn borrowed_local_input_avoids_snapshot_clones_profile() {
-    const ITERATIONS: usize = 10_000;
-
-    let tenant_id = "tenant_1";
+#[ignore = "isolated complete local evaluation allocation measurement"]
+fn given_borrowed_snapshots_when_evaluated_then_report_allocations_and_latency() {
+    const ITERATIONS: usize = 100;
+    let evaluator = LocalAuthzEvaluator::new(runtime_with_read_role());
+    let config = evaluator.runtime().config().clone();
+    let cold = AllocationGuard::start(
+        module_path!(),
+        "runtime_build",
+        file!(),
+        line!(),
+        Some("cold"),
+    );
+    let started = std::time::Instant::now();
+    let thread_started = cpu_time::ThreadTime::now();
+    let built = EvaluationRuntime::compile(config, 1).expect("cold runtime");
+    let cpu_ns = thread_started.elapsed().as_nanos();
+    let elapsed_ns = started.elapsed().as_nanos();
+    let report = cold.finish();
+    alloc_counter::emit_report(&report).expect("allocation report");
+    println!(
+        "cold_runtime elapsed_ns={elapsed_ns} cpu_ns={cpu_ns} allocations={} bytes={}",
+        report.allocation_count, report.allocated_bytes
+    );
+    assert!((1..=13_000).contains(&report.allocation_count));
+    assert!((1..=4_750_000).contains(&report.allocated_bytes));
+    black_box(built);
+    let now = Timestamp::from_second(1_000).expect("timestamp");
     let request = EvaluationRequest {
         subject: Subject::user("user_1"),
-        resource: Resource::new("document", "doc_1"),
+        resource: Resource::new("document", "doc_0"),
         action: Action::new("read"),
         context: None,
         jwt_context: None,
         session_context: None,
         token_context: None,
     };
+    let resource_access = ResourceAccessSnapshot {
+        tenant_id: "tenant_1".into(),
+        resource_type: "document".into(),
+        resource_id: "doc_0".into(),
+        properties: json!({}),
+        resource_parents: vec![],
+        fetched_at_ms: 1,
+    };
+    let mut first_sample = None;
+    for count in [1, 64, 1_024] {
+        let subject_access = SubjectAccessSnapshot {
+            tenant_id: "tenant_1".into(),
+            subject: request.subject.clone(),
+            assignments: (0..count)
+                .map(|index| {
+                    assignment(
+                        "reader",
+                        Some("resource:document"),
+                        Some(&format!("doc_{index}")),
+                    )
+                })
+                .collect(),
+            subject_parents: vec![],
+            resource_scopes: HashMap::new(),
+            fetched_at_ms: 1,
+        };
+        // The first evaluation includes process-wide immutable Cedar constants.
+        // Measure it independently from repeated calls against this runtime.
+        let cold = AllocationGuard::start(
+            module_path!(),
+            "local_evaluation",
+            file!(),
+            line!(),
+            Some("cold"),
+        );
+        let result = evaluator
+            .evaluate_at(
+                LocalEvaluationInput {
+                    tenant_id: "tenant_1",
+                    request: request.clone(),
+                    trusted_context: TrustedAuthorizationContext::default(),
+                    subject_access: &subject_access,
+                    resource_access: &resource_access,
+                },
+                now,
+            )
+            .expect("cold evaluation");
+        assert!(result.decision);
+        let report = cold.finish();
+        alloc_counter::emit_report(&report).expect("allocation report");
+        println!(
+            "cold_evaluation assignments={count} allocations={} bytes={}",
+            report.allocation_count, report.allocated_bytes
+        );
+        let guard =
+            AllocationGuard::start(module_path!(), "local_evaluation", file!(), line!(), None);
+        let started = Instant::now();
+        for _ in 0..ITERATIONS {
+            let result = evaluator
+                .evaluate_at(
+                    LocalEvaluationInput {
+                        tenant_id: "tenant_1",
+                        request: request.clone(),
+                        trusted_context: TrustedAuthorizationContext::default(),
+                        subject_access: &subject_access,
+                        resource_access: &resource_access,
+                    },
+                    now,
+                )
+                .expect("evaluation");
+            assert!(black_box(result).decision);
+        }
+        let elapsed = started.elapsed();
+        let allocations = guard.finish();
+        alloc_counter::emit_report(&allocations).expect("allocation report");
+        let sample = (allocations.allocation_count, allocations.allocated_bytes);
+        assert!(
+            sample.0 <= 145 * ITERATIONS as u64,
+            "complete warm evaluation allocation budget"
+        );
+        assert!(
+            sample.1 <= 28_000 * ITERATIONS as u64,
+            "complete warm evaluation byte budget"
+        );
+        assert_eq!(
+            *first_sample.get_or_insert(sample),
+            sample,
+            "snapshot assignments must be borrowed during evaluation"
+        );
+        println!(
+            "assignments={count} iterations={ITERATIONS} allocations={} bytes={} elapsed_us={}",
+            allocations.allocation_count,
+            allocations.allocated_bytes,
+            elapsed.as_micros()
+        );
+    }
+}
+
+#[test]
+#[ignore = "isolated varied-resource warm allocation measurement"]
+fn given_scoped_roles_when_resources_vary_then_each_request_keeps_its_authority() {
+    const ITERATIONS: usize = 300;
+    let evaluator = LocalAuthzEvaluator::new(runtime_with_read_role());
+    let now = Timestamp::from_second(1_000).expect("timestamp");
     let subject_access = SubjectAccessSnapshot {
-        tenant_id: "tenant_1".to_string(),
-        subject: request.subject.clone(),
-        assignments: (0..64)
-            .map(|index| assignment(&format!("reader_{index}"), Some("tenant"), None))
-            .collect(),
-        subject_parents: (0..64)
-            .map(|index| parent("role", &format!("reader_{index}")))
-            .collect(),
+        tenant_id: "tenant_1".into(),
+        subject: Subject::user("user_1"),
+        assignments: vec![
+            assignment("reader", Some("resource:document"), Some("doc_0")),
+            assignment("reader", Some("resource:document"), Some("doc_1")),
+        ],
+        subject_parents: vec![],
         resource_scopes: HashMap::new(),
         fetched_at_ms: 1,
     };
-    let resource_access = ResourceAccessSnapshot {
-        tenant_id: "tenant_1".to_string(),
-        resource_type: "document".to_string(),
-        resource_id: "doc_1".to_string(),
-        properties: json!({}),
-        resource_parents: (0..16)
-            .map(|index| parent("group", &format!("group_{index}")))
-            .collect(),
-        fetched_at_ms: 1,
+    let resources = (0..3)
+        .map(|index| ResourceAccessSnapshot {
+            tenant_id: "tenant_1".into(),
+            resource_type: "document".into(),
+            resource_id: format!("doc_{index}"),
+            properties: json!({}),
+            resource_parents: vec![],
+            fetched_at_ms: 1,
+        })
+        .collect::<Vec<_>>();
+    let evaluate = |index: usize| {
+        let resource = &resources[index % resources.len()];
+        let request = EvaluationRequest {
+            subject: Subject::user("user_1"),
+            resource: Resource::new("document", resource.resource_id.clone()),
+            action: Action::new("read"),
+            context: None,
+            jwt_context: None,
+            session_context: None,
+            token_context: None,
+        };
+        let response = evaluator
+            .evaluate_at(
+                LocalEvaluationInput {
+                    tenant_id: "tenant_1",
+                    request,
+                    trusted_context: TrustedAuthorizationContext::default(),
+                    subject_access: &subject_access,
+                    resource_access: resource,
+                },
+                now,
+            )
+            .expect("evaluation");
+        assert_eq!(response.decision, index % resources.len() != 2);
+        black_box(response);
     };
-
-    let owned_guard = AllocationGuard::start(
+    for index in 0..3 {
+        evaluate(index);
+    }
+    let guard = AllocationGuard::start(
         module_path!(),
-        "borrowed_local_input_avoids_snapshot_clones_profile",
+        "varied_resource_evaluation",
         file!(),
         line!(),
-        Some("owned_local_input"),
+        None,
     );
-    for _ in 0..ITERATIONS {
-        black_box(LocalEvaluationInput {
-            tenant_id: tenant_id.to_string(),
-            request: request.clone(),
-            trusted_context: TrustedAuthorizationContext::default(),
-            subject_access: subject_access.clone(),
-            resource_access: resource_access.clone(),
-        });
+    let started = Instant::now();
+    let cpu_started = cpu_time::ThreadTime::now();
+    for index in 0..ITERATIONS {
+        evaluate(index);
     }
-    let owned_allocations = owned_guard.finish();
-
-    let borrowed_guard = AllocationGuard::start(
-        module_path!(),
-        "borrowed_local_input_avoids_snapshot_clones_profile",
-        file!(),
-        line!(),
-        Some("borrowed_local_input"),
-    );
-    for _ in 0..ITERATIONS {
-        black_box(LocalEvaluationInput {
-            tenant_id,
-            request: request.clone(),
-            trusted_context: TrustedAuthorizationContext::default(),
-            subject_access: &subject_access,
-            resource_access: &resource_access,
-        });
-    }
-    let borrowed_allocations = borrowed_guard.finish();
-
-    let mut owned_ns = 0_u128;
-    let mut borrowed_ns = 0_u128;
-    for iteration in 0..ITERATIONS {
-        if iteration % 2 == 0 {
-            let started = Instant::now();
-            black_box(LocalEvaluationInput {
-                tenant_id,
-                request: request.clone(),
-                trusted_context: TrustedAuthorizationContext::default(),
-                subject_access: &subject_access,
-                resource_access: &resource_access,
-            });
-            borrowed_ns += started.elapsed().as_nanos();
-            let started = Instant::now();
-            black_box(LocalEvaluationInput {
-                tenant_id: tenant_id.to_string(),
-                request: request.clone(),
-                trusted_context: TrustedAuthorizationContext::default(),
-                subject_access: subject_access.clone(),
-                resource_access: resource_access.clone(),
-            });
-            owned_ns += started.elapsed().as_nanos();
-        } else {
-            let started = Instant::now();
-            black_box(LocalEvaluationInput {
-                tenant_id: tenant_id.to_string(),
-                request: request.clone(),
-                trusted_context: TrustedAuthorizationContext::default(),
-                subject_access: subject_access.clone(),
-                resource_access: resource_access.clone(),
-            });
-            owned_ns += started.elapsed().as_nanos();
-            let started = Instant::now();
-            black_box(LocalEvaluationInput {
-                tenant_id,
-                request: request.clone(),
-                trusted_context: TrustedAuthorizationContext::default(),
-                subject_access: &subject_access,
-                resource_access: &resource_access,
-            });
-            borrowed_ns += started.elapsed().as_nanos();
-        }
-    }
-
-    assert!(
-        borrowed_allocations.allocation_count < owned_allocations.allocation_count,
-        "borrowed allocations={} owned allocations={}",
-        borrowed_allocations.allocation_count,
-        owned_allocations.allocation_count,
-    );
-    eprintln!(
-        "p2_036_borrowed_input_profile|iterations={ITERATIONS}|owned_allocations={}|borrowed_allocations={}|owned_bytes={}|borrowed_bytes={}|owned_ns={owned_ns}|borrowed_ns={borrowed_ns}",
-        owned_allocations.allocation_count,
-        borrowed_allocations.allocation_count,
-        owned_allocations.allocated_bytes,
-        borrowed_allocations.allocated_bytes,
+    let cpu_ns = cpu_started.elapsed().as_nanos();
+    let elapsed_ns = started.elapsed().as_nanos();
+    let report = guard.finish();
+    alloc_counter::emit_report(&report).expect("allocation report");
+    println!(
+        "varied_resources iterations={ITERATIONS} allocations={} bytes={} elapsed_ns={elapsed_ns} \
+         cpu_ns={cpu_ns}",
+        report.allocation_count, report.allocated_bytes
     );
 }
 
@@ -3737,7 +3740,6 @@ fn typed_internal_context_avoids_json_round_trip_profile() {
 
 fn runtime_with_multi_resource_read_role() -> EvaluationRuntime {
     build_runtime(ConfigurationModel {
-        version: 1,
         resource_types: vec![
             authz_types::ResourceType {
                 id: "document".into(),
@@ -3811,7 +3813,6 @@ fn runtime_with_multi_resource_read_role() -> EvaluationRuntime {
 
 fn runtime_with_read_write_scope_mapping() -> EvaluationRuntime {
     build_runtime(ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -3866,7 +3867,6 @@ fn runtime_with_read_write_scope_mapping() -> EvaluationRuntime {
 
 fn runtime_with_org_manage_role() -> EvaluationRuntime {
     build_runtime(ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "organization".into(),
             name: "Organization".into(),
@@ -3910,8 +3910,7 @@ fn runtime_with_org_manage_role() -> EvaluationRuntime {
 
 fn build_runtime(config: ConfigurationModel) -> EvaluationRuntime {
     let config = config.into_validated().expect("valid config");
-    let bundle = authz_cedar::compile_policy_bundle(&config, 1).expect("compiled bundle");
-    EvaluationRuntime::build(config, &bundle).expect("runtime")
+    EvaluationRuntime::compile(config, 1).expect("runtime")
 }
 
 fn permanent_assignment_policy() -> AccessAssignmentPolicySpec {
@@ -3922,7 +3921,6 @@ fn permanent_assignment_policy() -> AccessAssignmentPolicySpec {
 #[test]
 fn runtime_rejects_bundle_compiled_from_a_different_configuration() {
     let config_a = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -3954,7 +3952,6 @@ fn runtime_rejects_bundle_compiled_from_a_different_configuration() {
     .into_validated()
     .expect("config A");
     let config_b = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -3985,18 +3982,28 @@ fn runtime_rejects_bundle_compiled_from_a_different_configuration() {
     }
     .into_validated()
     .expect("config B");
-    let bundle_b = authz_cedar::compile_policy_bundle(&config_b, 1).expect("bundle B");
+    let bundle_b = authz_cedar::compile_policy_bundle(&config_b, 7).expect("bundle B");
 
-    let error = EvaluationRuntime::build(config_a, &bundle_b)
-        .expect_err("a bundle from another configuration must be rejected");
-    assert!(matches!(error, crate::AuthzRuntimeError::Build));
+    let mut corrupt_bundle = bundle_b.clone();
+    corrupt_bundle.policy_slices[0].policies_json.push(' ');
+    for build in [
+        EvaluationRuntime::build,
+        EvaluationRuntime::build_from_issuer,
+    ] {
+        let verified = build(config_b.clone(), &bundle_b).expect("bundle of its own model");
+        assert_eq!(verified.policy_version(), 7);
+        let error = build(config_a.clone(), &bundle_b)
+            .expect_err("a bundle from another configuration must be rejected");
+        assert!(matches!(error, crate::AuthzRuntimeError::Build));
+        build(config_b.clone(), &corrupt_bundle).expect_err("a corrupt bundle must be rejected");
+    }
 }
 
 #[test]
 fn given_reader_snapshot_when_evaluating_via_convenience_api_then_allows_and_reports_permission() {
     // Given a current trusted snapshot for a tenant-wide reader assignment.
     let evaluator = LocalAuthzEvaluator::from_arc(Arc::new(runtime_with_read_role()));
-    assert_eq!(evaluator.runtime().config().version, 1);
+    assert_eq!(evaluator.runtime().policy_version(), 1);
 
     // When the public convenience API evaluates the request.
     let response = evaluator
@@ -4028,6 +4035,7 @@ fn given_trusted_subject_mismatch_when_resolving_permissions_then_denies_while_c
         &TrustedAuthorizationContext::from_validated_parts(&trusted_user, None, None, None),
         &input.request.subject,
         &input.subject_access.subject_parents,
+        Timestamp::now(),
     );
 
     // Then the control receives the declared document:read permission.
@@ -4049,6 +4057,7 @@ fn given_trusted_subject_mismatch_when_resolving_permissions_then_denies_while_c
         ),
         &input.request.subject,
         &input.subject_access.subject_parents,
+        Timestamp::now(),
     );
     assert_eq!(
         best_permission_for_action_with_bits(&runtime, "document", "read", &mismatched.permissions,),
@@ -4074,6 +4083,7 @@ fn given_request_and_explicit_subject_differ_when_resolving_permissions_then_den
         &trusted_context,
         &explicit_subject,
         &input.subject_access.subject_parents,
+        Timestamp::now(),
     );
 
     // Then the request subject cannot borrow another subject's grant.
@@ -4081,6 +4091,48 @@ fn given_request_and_explicit_subject_differ_when_resolving_permissions_then_den
         best_permission_for_action_with_bits(&runtime, "document", "read", &scoped.permissions,),
         None
     );
+}
+
+#[test]
+fn given_expired_assignment_when_resolving_permissions_then_it_grants_nothing() {
+    // Given one reader grant evaluated before and after its expiry.
+    let runtime = runtime_with_read_role();
+    let subject = Subject::user("user_1");
+    let request = EvaluationRequest {
+        subject: subject.clone(),
+        resource: Resource::new("document", "doc_1"),
+        action: Action::new("read"),
+        context: None,
+        jwt_context: None,
+        session_context: None,
+        token_context: None,
+    };
+    let trusted_context =
+        TrustedAuthorizationContext::from_validated_parts(&subject, None, None, None);
+    let assignments = vec![EffectiveRoleAssignment {
+        expires_at: Some(Timestamp::from_second(2_000).expect("timestamp")),
+        ..assignment("reader", Some("tenant"), None)
+    }];
+    let resolve_at = |second: i64| {
+        let scoped = permissions_for_request_bits(
+            &runtime,
+            &assignments,
+            &request,
+            &trusted_context,
+            &subject,
+            &[],
+            Timestamp::from_second(second).expect("timestamp"),
+        );
+        best_permission_for_action_with_bits(&runtime, "document", "read", &scoped.permissions)
+    };
+
+    // When permissions resolve before and after the expiry.
+    let active = resolve_at(1_000);
+    let expired = resolve_at(3_000);
+
+    // Then only the active grant yields a permission.
+    assert_eq!(active, Some("document:read".to_string()));
+    assert_eq!(expired, None);
 }
 
 #[test]
@@ -4110,6 +4162,7 @@ fn given_same_subject_id_with_different_types_when_resolving_permissions_then_de
         &matching_user_context,
         &request_subject,
         &[],
+        Timestamp::now(),
     );
 
     // Then the matching User identity is grant-capable.
@@ -4131,6 +4184,7 @@ fn given_same_subject_id_with_different_types_when_resolving_permissions_then_de
         &trusted_context,
         &explicit_subject,
         &[],
+        Timestamp::now(),
     );
 
     // Then an identity type collision cannot borrow the Role's grant.
@@ -4216,93 +4270,31 @@ fn given_tenant_assignment_without_principal_when_evaluating_then_grants_to_requ
 }
 
 #[test]
-fn given_trusted_jwt_role_scopes_when_evaluating_then_only_applicable_scopes_grant() {
-    // Given one evaluator and JWT roles covering every supported scope shape.
+fn given_a_trusted_token_when_the_snapshot_has_no_roles_then_no_claim_scope_can_grant() {
     let evaluator = LocalAuthzEvaluator::new(runtime_with_read_role());
-    let cases = vec![
-        (
-            "unknown role",
-            RoleAssignment {
-                role_id: "unknown_role".to_string(),
-                scope: RoleScope::Global,
-            },
-            false,
-        ),
-        (
-            "matching org",
-            RoleAssignment {
-                role_id: "reader".to_string(),
-                scope: RoleScope::Org {
-                    org_id: "org_1".to_string(),
-                },
-            },
-            true,
-        ),
-        (
-            "other org",
-            RoleAssignment {
-                role_id: "reader".to_string(),
-                scope: RoleScope::Org {
-                    org_id: "org_2".to_string(),
-                },
-            },
-            false,
-        ),
-        (
-            "matching resource",
-            RoleAssignment {
-                role_id: "reader".to_string(),
-                scope: RoleScope::Resource {
-                    resource_type: "document".to_string(),
-                    resource_id: "doc_1".to_string(),
-                },
-            },
-            true,
-        ),
-        (
-            "other resource",
-            RoleAssignment {
-                role_id: "reader".to_string(),
-                scope: RoleScope::Resource {
-                    resource_type: "document".to_string(),
-                    resource_id: "doc_2".to_string(),
-                },
-            },
-            false,
-        ),
-        (
-            "group role",
-            RoleAssignment {
-                role_id: "reader".to_string(),
-                scope: RoleScope::Group {
-                    group_id: "group_1".to_string(),
-                },
-            },
-            false,
-        ),
-    ];
-
-    // When each trusted role is evaluated against the authoritative org.
-    for (label, role, expected) in cases {
+    let now = Timestamp::from_second(1_000).expect("timestamp");
+    for scope in [
+        RoleScope::Global,
+        RoleScope::Org { org_id: "org_1".into() },
+        RoleScope::Org { org_id: "org_2".into() },
+        RoleScope::Resource { resource_type: "document".into(), resource_id: "doc_1".into() },
+        RoleScope::Resource { resource_type: "document".into(), resource_id: "doc_2".into() },
+        RoleScope::Group { group_id: "group_1".into() },
+    ] {
         let mut input = reader_input("read", 1);
         input.subject_access.assignments.clear();
         input.subject_access.subject_parents.clear();
         input.resource_access.properties = json!({"org_id": "org_1"});
-        let subject = input.request.subject.clone();
-        let trusted_context = TrustedAuthorizationContext::from_validated_parts(
-            &subject,
+        let role = RoleAssignment { role_id: "reader".into(), scope: scope.clone() };
+        input.trusted_context = TrustedAuthorizationContext::from_validated_parts(
+            &input.request.subject,
             Some(JwtContext::complete(Vec::new(), Vec::new(), vec![role])),
             None,
             None,
         );
-        input.trusted_context = trusted_context;
-
-        let response = evaluator
-            .evaluate_at(input, Timestamp::from_second(1_000).expect("timestamp"))
-            .unwrap_or_else(|_| panic!("{label} evaluation failed"));
-
-        // Then only the role scope that covers this resource can grant.
-        assert_eq!(response.decision, expected, "case: {label}");
+        let response = evaluator.evaluate_at(input, now).expect("evaluation");
+        assert!(!response.decision, "{scope:?}");
+        assert_eq!(response.context.unwrap().candidate_roles, Some(vec![]), "{scope:?}");
     }
 }
 
@@ -4435,7 +4427,7 @@ fn given_resource_scoped_assignment_when_evaluating_then_only_matching_snapshot_
 }
 
 #[test]
-fn given_subject_token_owner_has_target_org_assignment_when_evaluating_then_allows() {
+fn given_subject_token_owner_org_assignment_when_evaluated_then_expiry_controls_the_grant() {
     // Given a subject-bound token and an assignment scoped to its target org.
     let evaluator = LocalAuthzEvaluator::new(runtime_with_org_manage_role());
     let subject = Subject::user("user_1");
@@ -4481,13 +4473,16 @@ fn given_subject_token_owner_has_target_org_assignment_when_evaluating_then_allo
         },
     };
 
-    // When evaluating at the supplied clock.
-    let response = evaluator
-        .evaluate_at(input, Timestamp::from_second(1_000).expect("timestamp"))
-        .expect("matching token owner org is a normal evaluation");
-
-    // Then the owner-org check and token ceiling both permit the grant.
-    assert!(response.decision);
+    // The role and the token owner's organization membership expire together.
+    for expiration in [999, 1_000, 1_001] {
+        let mut candidate = input.clone();
+        candidate.subject_access.assignments[0].expires_at =
+            Some(Timestamp::from_second(expiration).expect("assignment expiry"));
+        let response = evaluator
+            .evaluate_at(candidate, Timestamp::from_second(1_000).expect("timestamp"))
+            .expect("organization token evaluation");
+        assert_eq!(response.decision, expiration > 1_000, "at {expiration}");
+    }
 }
 
 #[test]
@@ -4668,7 +4663,6 @@ fn given_direct_role_actions_when_full_access_credentials_evaluate_then_subject_
         resource_type: "document".into(),
         action_name: "read".into(),
         scopes: vec![Scope::Tenant],
-        limit: None,
     }];
     let evaluator = LocalAuthzEvaluator::new(build_runtime(config));
     let full = TokenContext::new(
@@ -4767,7 +4761,6 @@ fn runtime_with_document_roles(roles: &[(&str, &str, Scope)]) -> EvaluationRunti
         ..StepUpRule::require_acr("mfa", "Require MFA", AcrLevel::MultiFactor)
     };
     build_runtime(ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: "document".into(),
             name: "Document".into(),
@@ -4884,53 +4877,53 @@ fn read_document(resource_id: &str, resource_properties: serde_json::Value) -> D
 }
 
 #[test]
-fn given_own_scope_role_covering_and_tenant_role_assigned_elsewhere_when_reading_then_denies() {
-    // Given `owner_reader` (Own) tenant-wide and `reader` (Tenant) assigned
-    // only on doc_2, with both roles also present as snapshot role parents.
+fn given_org_scope_role_covering_and_tenant_role_assigned_elsewhere_when_reading_then_denies() {
+    // Given `org_reader` (Org) tenant-wide and `reader` (Tenant) assigned
+    // only on doc_2, for a subject outside the document's organization.
     let runtime = runtime_with_document_roles(&[
-        ("owner_reader", "read", Scope::Own),
+        ("org_reader", "read", Scope::Org),
         ("reader", "read", Scope::Tenant),
     ]);
-    let mut request = read_document("doc_1", json!({"owner_id": "someone_else"}));
+    let mut request = read_document("doc_1", json!({"org_id": "org_other"}));
     request.assignments = vec![
-        assignment("owner_reader", None, None),
+        assignment("org_reader", None, None),
         assignment("reader", Some("resource:document"), Some("doc_2")),
     ];
 
-    // When reading doc_1, which the subject does not own.
+    // When reading doc_1.
     let response = request.evaluate(runtime);
 
-    // Then `owner_reader` passes the bit gate but fails its Own guard, and
+    // Then `org_reader` passes the bit gate but fails its Org guard, and
     // `reader` cannot lend its Tenant scope because it does not cover doc_1.
     assert!(!response.decision, "roles must not mix: {response:?}");
 }
 
 #[test]
-fn given_org_admin_for_org_a_and_tenant_own_role_when_reading_org_b_document_then_denies() {
+fn given_org_admin_for_org_a_and_tenant_wide_public_role_when_reading_org_b_document_then_denies() {
     // Given `admin` (Tenant scope) assigned for org_a and a tenant-wide
-    // `owner_reader` (Own) that also grants read.
+    // `public_reader` (Public) that also grants read.
     let runtime = runtime_with_document_roles(&[
-        ("owner_reader", "read", Scope::Own),
+        ("public_reader", "read", Scope::Public),
         ("admin", "read", Scope::Tenant),
     ]);
     let assignments = vec![
-        assignment("owner_reader", None, None),
+        assignment("public_reader", None, None),
         assignment("admin", Some("org"), Some("org_a")),
     ];
     let org_b = {
-        let mut request = read_document("doc_b", json!({"org_id": "org_b", "owner_id": "x"}));
+        let mut request = read_document("doc_b", json!({"org_id": "org_b"}));
         request.assignments = assignments.clone();
         request
     };
     let org_a = {
-        let mut request = read_document("doc_a", json!({"org_id": "org_a", "owner_id": "x"}));
+        let mut request = read_document("doc_a", json!({"org_id": "org_a"}));
         request.assignments = assignments;
         request
     };
 
     // When reading a document in each org.
     let org_b_response = org_b.evaluate(runtime_with_document_roles(&[
-        ("owner_reader", "read", Scope::Own),
+        ("public_reader", "read", Scope::Public),
         ("admin", "read", Scope::Tenant),
     ]));
     let org_a_response = org_a.evaluate(runtime);
@@ -4946,18 +4939,18 @@ fn given_org_admin_for_org_a_and_tenant_own_role_when_reading_org_b_document_the
 
 #[test]
 fn given_role_parent_without_assignment_when_reading_then_denies() {
-    // Given a tenant-wide `owner_reader` (Own) and relationship-derived role
+    // Given a tenant-wide `org_reader` (Org) and relationship-derived role
     // parents for `reader` in every spelling Cedar canonicalizes to Role.
     for role_type in ["role", "Role", "_role"] {
         let runtime = runtime_with_document_roles(&[
-            ("owner_reader", "read", Scope::Own),
+            ("org_reader", "read", Scope::Org),
             ("reader", "read", Scope::Tenant),
         ]);
-        let mut request = read_document("doc_1", json!({"owner_id": "someone_else"}));
-        request.assignments = vec![assignment("owner_reader", None, None)];
+        let mut request = read_document("doc_1", json!({"org_id": "org_other"}));
+        request.assignments = vec![assignment("org_reader", None, None)];
         request.subject_parents = vec![parent(role_type, "reader")];
 
-        // When reading a document the subject does not own.
+        // When reading a document outside the subject's organizations.
         let response = request.evaluate(runtime);
 
         // Then a role parent without a covering assignment grants nothing.
@@ -5051,15 +5044,15 @@ fn given_delegated_service_token_when_step_up_exempts_api_keys_then_subject_sess
 #[test]
 fn given_incomplete_jwt_resource_role_when_reading_then_resource_scope_is_not_granted() {
     // Given `editor` (Resource scope) assigned on doc_2, a tenant-wide
-    // `owner_reader` (Own), and an incomplete JWT naming editor on doc_9.
+    // `org_reader` (Org), and an incomplete JWT naming editor on doc_9.
     let runtime = runtime_with_document_roles(&[
-        ("owner_reader", "read", Scope::Own),
+        ("org_reader", "read", Scope::Org),
         ("editor", "read", Scope::resource("document")),
     ]);
     let subject = Subject::user("user_1");
-    let mut request = read_document("doc_9", json!({"owner_id": "someone_else"}));
+    let mut request = read_document("doc_9", json!({"org_id": "org_other"}));
     request.assignments = vec![
-        assignment("owner_reader", None, None),
+        assignment("org_reader", None, None),
         assignment("editor", Some("resource:document"), Some("doc_2")),
     ];
     request.trusted_context = TrustedAuthorizationContext::from_validated_parts(
@@ -5162,4 +5155,722 @@ fn evaluate_delegated_reader(
             Timestamp::from_second(1_000).expect("timestamp"),
         )
         .expect("evaluation")
+}
+
+const ATTRIBUTION_POLICY_VERSION: u64 = 42;
+
+/// Document roles for attribution: `reader` and `contractor` both grant
+/// `read`; `writer` grants only `write`; `contractor`'s permission denies
+/// `export` within its org scope; `auditor` denies `export` of public
+/// documents directly.
+fn attribution_runtime() -> EvaluationRuntime {
+    document_runtime(
+        json!([
+            {"id": "document:read", "actions": ["read"]},
+            {"id": "document:write", "actions": ["write"]},
+            {"id": "document:restricted", "actions": ["read"], "not_actions": ["export"]}
+        ]),
+        json!([
+            {"id": "reader", "permissions": {"document:read": "tenant"}},
+            {"id": "writer", "permissions": {"document:write": "tenant"}},
+            {"id": "contractor", "permissions": {"document:restricted": "org"}},
+            {"id": "auditor", "permissions": {"document:read": "tenant"},
+                "not_actions": {"export": "public"}}
+        ]),
+    )
+}
+
+/// A runtime for documents with the actions `read`, `write` and `export`.
+/// Permissions list action names. Roles map a permission or an action to its
+/// scope. Every permission has a scope string of the same name, which a key
+/// can carry.
+fn document_runtime(permissions: serde_json::Value, roles: serde_json::Value) -> EvaluationRuntime {
+    let list = |value: &serde_json::Value| value.as_array().cloned().unwrap_or_default();
+    let actions = |names: &serde_json::Value| {
+        list(names)
+            .iter()
+            .map(|name| json!({"resource_type": "document", "action_name": name}))
+            .collect::<Vec<_>>()
+    };
+    let scoped = |entries: &serde_json::Value, entry: &dyn Fn(&str) -> serde_json::Value| {
+        entries
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, scope)| {
+                let mut entry = entry(name);
+                entry["scopes"] = json!([scope]);
+                entry
+            })
+            .collect::<Vec<_>>()
+    };
+    let permission_entry = |id: &str| json!({"permission_id": id});
+    let action_entry = |name: &str| json!({"resource_type": "document", "action_name": name});
+    let config: ConfigurationModel = serde_json::from_value(json!({
+        "resource_types": [{"id": "document", "name": "Document",
+            "actions": [{"name": "read"}, {"name": "write"}, {"name": "export"}]}],
+        "permissions": list(&permissions).iter().map(|permission| json!({
+            "id": permission["id"],
+            "name": permission["id"],
+            "actions": actions(&permission["actions"]),
+            "not_actions": actions(&permission["not_actions"]),
+        })).collect::<Vec<_>>(),
+        "roles": list(&roles).iter().map(|role| json!({
+            "id": role["id"],
+            "name": role["id"],
+            "permissions": scoped(&role["permissions"], &permission_entry),
+            "actions": scoped(&role["actions"], &action_entry),
+            "not_actions": scoped(&role["not_actions"], &action_entry),
+            "assignment_policy": {"assignment_mode": "permanent_or_temporary"},
+        })).collect::<Vec<_>>(),
+        "scope_mappings": list(&permissions).iter().map(|permission| json!({
+            "scope": permission["id"], "permissions": [permission["id"]],
+        })).collect::<Vec<_>>(),
+    }))
+    .expect("document configuration");
+    let config = config
+        .into_validated()
+        .expect("valid document configuration");
+    EvaluationRuntime::compile(config, ATTRIBUTION_POLICY_VERSION).expect("document runtime")
+}
+
+struct DocumentEvaluation<'a> {
+    action: &'a str,
+    roles: &'a [&'a str],
+    token: Option<TokenContext>,
+    resource_properties: serde_json::Value,
+}
+
+fn evaluate_document_attribution(
+    evaluator: &LocalAuthzEvaluator,
+    evaluation: DocumentEvaluation<'_>,
+) -> authz_types::EvaluationResponse {
+    let subject = Subject::user("user_1");
+    let request = EvaluationRequest {
+        subject: subject.clone(),
+        // The caller's own claim of visibility is never trusted.
+        resource: Resource::new("document", "doc_1").with_properties(json!({"is_public": true})),
+        action: Action::new(evaluation.action),
+        context: None,
+        jwt_context: None,
+        session_context: None,
+        token_context: None,
+    };
+    evaluator
+        .evaluate_at(
+            LocalEvaluationInput {
+                tenant_id: "tenant_1".to_string(),
+                trusted_context: TrustedAuthorizationContext::from_validated_parts(
+                    &subject,
+                    None,
+                    None,
+                    evaluation.token,
+                ),
+                subject_access: SubjectAccessSnapshot {
+                    tenant_id: "tenant_1".to_string(),
+                    subject: subject.clone(),
+                    assignments: evaluation
+                        .roles
+                        .iter()
+                        .map(|role| assignment(role, Some("tenant"), None))
+                        .collect(),
+                    subject_parents: vec![parent("tenant", "tenant_1")],
+                    resource_scopes: HashMap::new(),
+                    fetched_at_ms: 1,
+                },
+                resource_access: ResourceAccessSnapshot {
+                    tenant_id: "tenant_1".to_string(),
+                    resource_type: "document".to_string(),
+                    resource_id: "doc_1".to_string(),
+                    properties: evaluation.resource_properties,
+                    resource_parents: vec![],
+                    fetched_at_ms: 1,
+                },
+                request,
+            },
+            Timestamp::from_second(1_000).expect("timestamp"),
+        )
+        .expect("evaluation")
+}
+
+fn scope_strings_token(scopes: &[&str]) -> TokenContext {
+    TokenContext::new(
+        "tok_1".into(),
+        "user_1".into(),
+        TokenScopeConfig::with_scopes(scopes.iter().map(ToString::to_string).collect())
+            .expect("scope strings"),
+    )
+}
+
+#[test]
+fn given_candidate_roles_when_evaluating_then_attribution_names_granting_roles_and_deciding_deny() {
+    // Given roles that grant, roles that only cover, and explicit denies.
+    let evaluator = LocalAuthzEvaluator::new(attribution_runtime());
+    let restricted_deny = authz_types::DenySource {
+        role: Some("contractor".into()),
+        permission: Some("document:restricted".into()),
+        action: "document:export".into(),
+        scope: Some("org".into()),
+    };
+    let cases = [
+        (
+            "several roles grant; a covering role that does not is only a candidate",
+            DocumentEvaluation {
+                action: "read",
+                roles: &["writer", "reader", "contractor"],
+                token: None,
+                resource_properties: json!({}),
+            },
+            true,
+            None,
+            Some(vec!["contractor", "reader"]),
+            None,
+        ),
+        (
+            "a key's scopes narrow each role's grant",
+            DocumentEvaluation {
+                action: "read",
+                roles: &["reader", "contractor"],
+                token: Some(scope_strings_token(&["document:read"])),
+                resource_properties: json!({}),
+            },
+            true,
+            None,
+            Some(vec!["reader"]),
+            None,
+        ),
+        (
+            "a permission's not_actions names its role, permission and scope",
+            DocumentEvaluation {
+                action: "export",
+                roles: &["reader", "contractor"],
+                token: None,
+                resource_properties: json!({}),
+            },
+            false,
+            Some("deny_matched"),
+            None,
+            Some(restricted_deny.clone()),
+        ),
+        (
+            "a key does not change the reason or the source of a deny",
+            DocumentEvaluation {
+                action: "export",
+                roles: &["contractor"],
+                token: Some(TokenContext::new(
+                    "tok_1".into(),
+                    "user_1".into(),
+                    TokenScopeConfig::full_access(),
+                )),
+                resource_properties: json!({}),
+            },
+            false,
+            Some("deny_matched"),
+            None,
+            Some(restricted_deny),
+        ),
+        (
+            "a role's own not_actions names only the role",
+            DocumentEvaluation {
+                action: "export",
+                roles: &["auditor"],
+                token: None,
+                resource_properties: json!({}),
+            },
+            false,
+            Some("deny_matched"),
+            None,
+            Some(authz_types::DenySource {
+                role: Some("auditor".into()),
+                permission: None,
+                action: "document:export".into(),
+                scope: Some("public".into()),
+            }),
+        ),
+        (
+            "the public-read exemption is attributed to no role",
+            DocumentEvaluation {
+                action: "read",
+                roles: &["writer"],
+                token: None,
+                resource_properties: json!({"is_public": true}),
+            },
+            true,
+            None,
+            None,
+            None,
+        ),
+        (
+            "no grant refuses without a deny source",
+            DocumentEvaluation {
+                action: "read",
+                roles: &["writer"],
+                token: None,
+                resource_properties: json!({}),
+            },
+            false,
+            Some("no_policy_allow"),
+            None,
+            None,
+        ),
+    ];
+    for (case, evaluation, decision, reason, granting, denied_by) in cases {
+        let mut candidates = evaluation
+            .roles
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        candidates.sort();
+
+        // When the evaluator decides.
+        let response = evaluate_document_attribution(&evaluator, evaluation);
+
+        // Then the context attributes the decision without overstating it.
+        assert_eq!(response.decision, decision, "{case}");
+        let context = response.context.expect(case);
+        assert_eq!(context.reason.as_deref(), reason, "{case}");
+        assert_eq!(context.candidate_roles, Some(candidates), "{case}");
+        assert_eq!(
+            context.granting_roles,
+            granting.map(|roles| roles.into_iter().map(String::from).collect()),
+            "{case}"
+        );
+        assert_eq!(context.denied_by, denied_by, "{case}");
+        assert_eq!(
+            context.policy_version,
+            Some(ATTRIBUTION_POLICY_VERSION),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn given_a_scoped_deny_when_evaluating_then_it_refuses_in_its_scope_and_where_it_is_undecidable() {
+    // Given a member of org_1 who may do everything, and tenant-wide roles
+    // that refuse `export` within one scope: by a permission, or directly.
+    let by_permission =
+        |scope: &str| json!({"id": "restricted", "permissions": {"document:no_export": scope}});
+    let by_role = |scope: &str| {
+        json!({"id": "restricted", "permissions": {"document:read": "tenant"},
+            "not_actions": {"export": scope}})
+    };
+    let runtime = |restricted: serde_json::Value| {
+        document_runtime(
+            json!([
+                {"id": "document:all", "actions": ["read", "write", "export"]},
+                {"id": "document:read", "actions": ["read"]},
+                {"id": "document:no_export", "actions": ["read"], "not_actions": ["export"]}
+            ]),
+            json!([{"id": "member", "permissions": {"document:all": "tenant"}}, restricted]),
+        )
+    };
+    let everywhere = || assignment("restricted", Some("tenant"), None);
+    let on = |document| assignment("restricted", Some("resource:document"), Some(document));
+    for (scope, granted, properties, refused) in [
+        ("tenant", everywhere(), json!({"org_id": "org_2"}), true),
+        ("org", everywhere(), json!({"org_id": "org_1"}), true),
+        ("org", everywhere(), json!({"org_id": "org_2"}), false),
+        ("org", everywhere(), json!({}), true),
+        ("org", on("doc_1"), json!({"org_id": "org_2"}), true),
+        ("org", on("doc_2"), json!({"org_id": "org_2"}), false),
+        ("public", everywhere(), json!({"is_public": true}), true),
+        ("public", everywhere(), json!({"is_public": false}), false),
+        ("public", everywhere(), json!({}), true),
+        ("resource:document", on("doc_1"), json!({}), true),
+        ("resource:document", on("doc_2"), json!({}), false),
+        ("resource:document", everywhere(), json!({}), false),
+    ] {
+        for restricted in [by_permission(scope), by_role(scope)] {
+            let case = format!("{restricted}, {properties}");
+            let mut request = read_document("doc_1", properties.clone());
+            request.action = "export";
+            request.assignments = vec![assignment("member", Some("tenant"), None), granted.clone()];
+            request.subject_parents = vec![parent("org", "org_1")];
+
+            // When the member exports.
+            let response = request.evaluate(runtime(restricted));
+
+            // Then the deny wins exactly where its scope covers the document
+            // or cannot be ruled out, and only then is it named.
+            assert_eq!(response.decision, !refused, "{case}");
+            let context = response.context.expect("decision context");
+            assert_eq!(
+                context.reason.as_deref(),
+                refused.then_some("deny_matched"),
+                "{case}"
+            );
+            assert_eq!(context.denied_by.is_some(), refused, "{case}");
+        }
+    }
+}
+
+#[test]
+fn given_several_scoped_denies_when_one_applies_then_the_refusal_names_that_one() {
+    // Given two roles that refuse `export`, the first by role ID only for
+    // public documents.
+    let runtime = document_runtime(
+        json!([{"id": "document:read", "actions": ["read"]}]),
+        json!([
+            {"id": "a_public", "permissions": {"document:read": "tenant"},
+                "not_actions": {"export": "public"}},
+            {"id": "b_org", "permissions": {"document:read": "tenant"},
+                "not_actions": {"export": "org"}}
+        ]),
+    );
+    let mut request = read_document("doc_1", json!({"org_id": "org_1", "is_public": false}));
+    request.action = "export";
+    request.assignments = vec![
+        assignment("a_public", Some("tenant"), None),
+        assignment("b_org", Some("tenant"), None),
+    ];
+    request.subject_parents = vec![parent("org", "org_1")];
+
+    // When a member of the document's organization exports a private document.
+    let context = request.evaluate(runtime).context.expect("decision context");
+
+    // Then the deny that does not cover it is not blamed.
+    assert_eq!(
+        context.denied_by,
+        Some(authz_types::DenySource {
+            role: Some("b_org".into()),
+            permission: None,
+            action: "document:export".into(),
+            scope: Some("org".into()),
+        })
+    );
+}
+
+#[test]
+fn given_a_denied_public_read_when_step_up_is_unmet_then_the_deny_is_reported() {
+    // Given `read` of public documents refused to a role, and a rule that asks
+    // every reader for MFA.
+    let mut config = attribution_runtime().config().clone().into_inner();
+    config.roles[0].not_actions = vec![RoleActionRef {
+        resource_type: "document".into(),
+        action_name: "read".into(),
+        scopes: vec![Scope::Public],
+    }];
+    config.step_up_rules = vec![StepUpRule::require_acr(
+        "mfa",
+        "Require MFA",
+        AcrLevel::MultiFactor,
+    )];
+    config.default_step_up_rule = Some("mfa".into());
+    let role = config.roles[0].id.clone();
+    let runtime = EvaluationRuntime::compile(
+        config.into_validated().expect("valid configuration"),
+        ATTRIBUTION_POLICY_VERSION,
+    )
+    .expect("runtime");
+
+    // When the role's holder reads a public document without MFA.
+    let response = evaluate_document_attribution(
+        &LocalAuthzEvaluator::new(runtime),
+        DocumentEvaluation {
+            action: "read",
+            roles: &[&role],
+            token: None,
+            resource_properties: json!({"is_public": true}),
+        },
+    );
+
+    // Then no challenge is offered: MFA would not change the answer.
+    assert!(!response.decision);
+    assert!(response.challenge.is_none());
+    let context = response.context.expect("decision context");
+    assert_eq!(context.reason.as_deref(), Some("deny_matched"));
+    assert_eq!(context.denied_by.and_then(|source| source.role), Some(role));
+}
+
+/// Every kind of key that user_1 can hold with only `permission_id`, and none.
+fn narrowed_credentials(permission_id: &str) -> Vec<(&'static str, TrustedAuthorizationContext)> {
+    let subject = Subject::user("user_1");
+    let with_key = |token: Option<TokenContext>| {
+        TrustedAuthorizationContext::from_validated_parts(&subject, None, None, token)
+    };
+    let full_access = || {
+        TokenContext::new(
+            "tok_1".into(),
+            "user_1".into(),
+            TokenScopeConfig::full_access(),
+        )
+    };
+    let fine_grained = TokenContext::new(
+        "tok_1".into(),
+        "user_1".into(),
+        TokenScopeConfig::fine_grained(FineGrainedScopes {
+            resource_permissions: [("document".into(), vec![permission_id.into()])].into(),
+            ..FineGrainedScopes::default()
+        })
+        .expect("fine-grained scopes"),
+    );
+    let service = TokenContext::delegated(
+        "tok_service".into(),
+        "svc_owner".into(),
+        TokenScopeConfig::with_scopes(vec![permission_id.into()]).expect("scope strings"),
+    );
+    vec![
+        ("no key", with_key(None)),
+        ("a full-access key", with_key(Some(full_access()))),
+        (
+            "a scope-string key",
+            with_key(Some(scope_strings_token(&[permission_id]))),
+        ),
+        ("a fine-grained key", with_key(Some(fine_grained))),
+        (
+            "a full-access key behind a narrow service",
+            with_key(Some(full_access())).with_delegated_ceiling(Some(&service)),
+        ),
+    ]
+}
+
+#[test]
+fn given_a_deny_in_one_organization_when_any_key_is_used_then_it_holds_there_and_only_there() {
+    // Given a member who may do everything, and a role in org_a that refuses
+    // `export`. No narrow key names the refusing permission.
+    let runtime = document_runtime(
+        json!([
+            {"id": "document:all", "actions": ["read", "write", "export"]},
+            {"id": "document:no_export", "actions": ["read"], "not_actions": ["export"]}
+        ]),
+        json!([
+            {"id": "member", "permissions": {"document:all": "tenant"}},
+            {"id": "restricted", "permissions": {"document:no_export": "org"}}
+        ]),
+    );
+    for other_memberships in [vec![], vec![parent("org", "org_b")]] {
+        for (key, credential) in narrowed_credentials("document:all") {
+            let evaluate = |action, org_id: &str| {
+                let mut request = read_document("doc_1", json!({"org_id": org_id}));
+                request.action = action;
+                request.assignments = vec![
+                    assignment("member", Some("tenant"), None),
+                    assignment("restricted", Some("org"), Some("org_a")),
+                ];
+                request.subject_parents.clone_from(&other_memberships);
+                request.trusted_context = credential.clone();
+                request.evaluate(runtime.clone())
+            };
+            let case = format!("{key}, {} more organizations", other_memberships.len());
+
+            // When the action is refused by the organization of the document.
+            let refused = evaluate("export", "org_a");
+
+            // Then no key allows what its owner is refused, and the reason
+            // and the source are those of the owner.
+            assert!(!refused.decision, "{case}");
+            let context = refused.context.expect("refusal context");
+            assert_eq!(context.reason.as_deref(), Some("deny_matched"), "{case}");
+            assert_eq!(
+                context.denied_by,
+                Some(authz_types::DenySource {
+                    role: Some("restricted".into()),
+                    permission: Some("document:no_export".into()),
+                    action: "document:export".into(),
+                    scope: Some("org".into()),
+                }),
+                "{case}"
+            );
+
+            // And the deny touches no other action or organization.
+            assert!(evaluate("write", "org_a").decision, "{case}");
+            assert!(evaluate("export", "org_b").decision, "{case}");
+        }
+    }
+}
+
+#[test]
+fn given_a_role_in_each_of_two_organizations_when_evaluating_then_each_applies_only_in_its_own() {
+    // Given a reader of org_a who is a writer of org_b, and a plain member of
+    // more organizations than one policy input may list.
+    let runtime = document_runtime(
+        json!([
+            {"id": "document:read", "actions": ["read"]},
+            {"id": "document:write", "actions": ["write"]}
+        ]),
+        json!([
+            {"id": "reader", "permissions": {"document:read": "org"}},
+            {"id": "writer", "permissions": {"document:write": "org"}}
+        ]),
+    );
+    for (org_id, action, allowed) in [
+        ("org_a", "read", true),
+        ("org_a", "write", false),
+        ("org_b", "read", false),
+        ("org_b", "write", true),
+        ("org_7", "read", false),
+        ("org_7", "write", false),
+        ("org_elsewhere", "read", false),
+        ("org_elsewhere", "write", false),
+    ] {
+        let mut request = read_document("doc_1", json!({"org_id": org_id}));
+        request.action = action;
+        request.assignments = vec![
+            assignment("reader", Some("org"), Some("org_a")),
+            assignment("writer", Some("org"), Some("org_b")),
+        ];
+        request.subject_parents = (0..1_100)
+            .map(|index| parent("org", &format!("org_{index}")))
+            .collect();
+
+        // When the person acts on a document of one organization, then
+        // exactly the role held there decides.
+        assert_eq!(
+            request.evaluate(runtime.clone()).decision,
+            allowed,
+            "{action} in {org_id}"
+        );
+    }
+}
+
+#[test]
+fn given_a_key_with_one_permission_when_another_grant_is_wider_then_the_key_keeps_its_own_scope() {
+    // Given an owner who may write public documents by one permission and
+    // every document by another grant: a permission, or the role itself.
+    let permissions = json!([
+        {"id": "document:write_public", "actions": ["write"]},
+        {"id": "document:write_all", "actions": ["write"]}
+    ]);
+    for role in [
+        json!({"id": "editor", "permissions": {
+            "document:write_public": "public", "document:write_all": "tenant"}}),
+        json!({"id": "editor", "permissions": {"document:write_public": "public"},
+            "actions": {"write": "tenant"}}),
+    ] {
+        let runtime = document_runtime(permissions.clone(), json!([role]));
+        for (key, credential) in narrowed_credentials("document:write_public") {
+            // A credential that carries the owner's whole authority keeps the
+            // wider grant.
+            let is_whole_authority = matches!(key, "no key" | "a full-access key");
+            for (is_public, allowed) in [(true, true), (false, is_whole_authority)] {
+                let mut request = read_document("doc_1", json!({"is_public": is_public}));
+                request.action = "write";
+                request.assignments = vec![assignment("editor", Some("tenant"), None)];
+                request.trusted_context = credential.clone();
+
+                // When the key writes a public and a private document, then
+                // the scope of the permission it names decides.
+                assert_eq!(
+                    request.evaluate(runtime.clone()).decision,
+                    allowed,
+                    "{key}, public {is_public}, {role}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn given_public_resource_when_keys_evaluate_read_then_exemption_follows_the_key_ceiling() {
+    // Given a public document and a subject without any grant.
+    let evaluator = LocalAuthzEvaluator::new(attribution_runtime());
+    let org_bound = TokenContext::delegated(
+        "tok_1".into(),
+        "svc_owner".into(),
+        serde_json::from_value(json!({"scope_type": "full_access", "org_id": "org_other"}))
+            .expect("org-bound scopes"),
+    );
+    let other_selected = TokenContext::new(
+        "tok_1".into(),
+        "user_1".into(),
+        TokenScopeConfig::fine_grained(FineGrainedScopes {
+            resource_selection: ResourceSelection::Selected,
+            selected_resources: vec!["document:doc_other".into()],
+            resource_permissions: [("document".into(), vec!["document:read".into()])].into(),
+            org_permissions: Default::default(),
+        })
+        .expect("selected scopes"),
+    );
+    let cases = [
+        ("no key", None, true, None),
+        (
+            "a full-access key",
+            Some(TokenContext::new(
+                "tok_1".into(),
+                "user_1".into(),
+                TokenScopeConfig::full_access(),
+            )),
+            true,
+            None,
+        ),
+        (
+            "a key whose scopes cover read",
+            Some(scope_strings_token(&["document:read"])),
+            true,
+            None,
+        ),
+        (
+            "a key whose scopes do not cover read",
+            Some(scope_strings_token(&["document:write"])),
+            false,
+            Some("token_permission_ceiling"),
+        ),
+        (
+            "a key selecting other resources",
+            Some(other_selected),
+            false,
+            Some("token_resource_scope"),
+        ),
+        (
+            "a key bound to another organization",
+            Some(org_bound),
+            false,
+            Some("token_org_mismatch"),
+        ),
+    ];
+    for (case, token, decision, reason) in cases {
+        // When the key evaluates the public read.
+        let response = evaluate_document_attribution(
+            &evaluator,
+            DocumentEvaluation {
+                action: "read",
+                roles: &[],
+                token,
+                resource_properties: json!({"is_public": true}),
+            },
+        );
+
+        // Then the exemption applies within, and never past, the key.
+        assert_eq!(response.decision, decision, "{case}");
+        let context = response.context.expect(case);
+        assert_eq!(context.reason.as_deref(), reason, "{case}");
+        assert_eq!(context.granting_roles, None, "{case}");
+        assert_eq!(
+            context.policy_version,
+            Some(ATTRIBUTION_POLICY_VERSION),
+            "{case}"
+        );
+    }
+
+    // And a caller's own is_public claim grants nothing.
+    let response = evaluate_document_attribution(
+        &evaluator,
+        DocumentEvaluation {
+            action: "read",
+            roles: &[],
+            token: None,
+            resource_properties: json!({}),
+        },
+    );
+    assert!(!response.decision);
+}
+
+#[test]
+fn given_step_up_challenge_when_evaluating_then_policy_version_is_reported() {
+    // Given a read that requires MFA, evaluated without a session.
+    let evaluator = LocalAuthzEvaluator::new(runtime_with_read_role_requiring_mfa());
+
+    // When the evaluator challenges.
+    let response = evaluator
+        .evaluate_at(
+            reader_input("read", 1),
+            Timestamp::from_second(1_000).expect("timestamp"),
+        )
+        .expect("challenge is a normal response");
+
+    // Then the challenge still names the version and candidates.
+    assert!(response.requires_step_up());
+    let context = response.context.expect("challenge context");
+    assert_eq!(context.policy_version, Some(1));
+    assert_eq!(context.candidate_roles, Some(vec!["reader".to_string()]));
 }

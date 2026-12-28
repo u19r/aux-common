@@ -45,13 +45,14 @@ fn valid_record() -> JobRecordV1 {
         retention_deadline: Timestamp::from_millis(30),
         deduplication: None,
         revision: 1,
+        restarts: 0,
     }
 }
 
 // Hand-maintained v1 bytes. Field groups keep the persisted body reviewable
 // without deriving the expected data from the decoder under test.
 const JOB_RECORD_VALUE: &str = concat!(
-    "014a000000c5",                     // version, tag, body length
+    "014a000000c9",                     // version, tag, body length
     "01010101010101010101010101010101", // job_id
     "000000046a6f6273",                 // namespace
     "0000000764656661756c74",           // queue
@@ -65,6 +66,7 @@ const JOB_RECORD_VALUE: &str = concat!(
     "01000101000000003b9aca00",         // effect, cost, timeout
     "00030000001bf08eb0000000000005f5e100000000012a05f2000000000201", // retry policy
     "000000000000000000001e000000000000000001", // mutable fields
+    "00000000",                         // restarts
 );
 
 const JOB_EFFECT_MODE_OFFSET: usize = 6 + 134;

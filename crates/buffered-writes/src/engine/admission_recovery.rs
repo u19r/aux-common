@@ -8,6 +8,6 @@ impl<T: Send + Sync + 'static> Engine<T> {
                 self.admissions.confirm(&id, receipt.fingerprint);
             }
         }
-        self.admissions.unknown_ids().is_empty()
+        !self.admissions.has_unknown_admissions()
     }
 }

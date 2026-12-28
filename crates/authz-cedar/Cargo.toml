@@ -12,6 +12,8 @@ doctest = false
 [dependencies]
 authz-types = { path = "../authz-types" }
 cedar-policy = { workspace = true }
+# Match cedar-policy because typed context uses its concrete value representation.
+cedar-policy-core = { version = "=4.15.0", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

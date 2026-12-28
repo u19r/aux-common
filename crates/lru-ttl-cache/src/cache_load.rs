@@ -2,6 +2,7 @@ use std::hash::Hash;
 
 use crate::{cache_entry::CacheEntry, core::CacheCore, load_lease::LoadLease};
 
+#[derive(Clone)]
 pub(super) enum LoadIntent<V> {
     Cold,
     Refresh(CacheEntry<V>),

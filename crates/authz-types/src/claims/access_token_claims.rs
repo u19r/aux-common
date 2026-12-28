@@ -92,6 +92,14 @@ pub struct OAuthAccessTokenClaimsInput {
     pub custom_claims: CustomClaims,
 }
 
+/// A present reference, also `null`, must be valid: a token without it has no
+/// access profile limit.
+fn deserialize_present_profile_reference<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<AccessProfileSessionReference>, D::Error> {
+    AccessProfileSessionReference::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct OAuthAccessTokenClaimsWire {
     #[serde(
@@ -136,7 +144,7 @@ struct OAuthAccessTokenClaimsWire {
     access_token_hash: Option<String>,
     #[serde(rename = "c_hash", default)]
     code_hash: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_profile_reference")]
     access_profile_session_reference: Option<AccessProfileSessionReference>,
     #[serde(flatten)]
     custom_claims: CustomClaims,

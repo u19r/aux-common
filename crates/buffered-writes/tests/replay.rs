@@ -452,7 +452,7 @@ async fn given_permanent_partial_replay_when_quarantined_then_preserve_original_
     assert_eq!(queue.inner.queued_len(), 0);
     let records = queue.quarantines.lock().unwrap();
     let record: serde_json::Value = serde_json::from_slice(&records[0]).unwrap();
-    assert_eq!(record["version"], 2);
+    assert_eq!(record["version"], 1);
     assert_eq!(record["reason"], "PermanentSinkFailure");
     assert_eq!(record["truncated"], false);
     assert_eq!(record["envelope_bytes"], bytes.len());

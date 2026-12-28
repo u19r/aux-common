@@ -44,6 +44,18 @@ fn given_high_cardinality_object_with_overflow_duplicate_when_validating_then_re
     assert!(JsonDocument::value_rejecting_duplicate_members(&document).is_err());
 }
 
+#[test]
+fn given_escaped_member_names_when_checking_duplicates_then_compares_decoded_names() {
+    for bytes in [
+        br#"{"alg":1,"a\u006cg":2}"#.as_slice(),
+        br#"{"a\u006cg":1,"alg":2}"#,
+    ] {
+        assert!(JsonDocument::reject_duplicate_members(bytes).is_err());
+        assert!(JsonDocument::value_rejecting_duplicate_members(bytes).is_err());
+    }
+    assert!(JsonDocument::reject_duplicate_members(br#"{"a\u006cg":1,"kid":2}"#).is_ok());
+}
+
 fn json_object_with_members(member_count: usize) -> Vec<u8> {
     let mut document = String::from("{");
     for index in 0..member_count {

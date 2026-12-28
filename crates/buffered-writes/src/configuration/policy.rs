@@ -337,6 +337,10 @@ impl WriteOptions {
         self
     }
 
+    pub(crate) fn into_identity(self) -> (Option<OperationId>, Option<TenantScope>) {
+        (self.operation_id, self.scope)
+    }
+
     #[must_use]
     pub fn operation_id(&self) -> Option<&OperationId> {
         self.operation_id.as_ref()

@@ -2,12 +2,12 @@
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::{TokenScopeConfig, TokenScopeType};
 
 /// Relationship between a validated token owner and the evaluated subject.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TokenSubjectBinding {
     /// A user token may authorize only its owner.
@@ -17,25 +17,32 @@ pub enum TokenSubjectBinding {
 }
 
 /// Validated token context included in evaluation requests.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[schema(example = json!({
-    "token_id": "tok_public_123",
-    "owner_id": "user_123",
-    "subject_binding": "subject",
-    "scopes": {
-        "scope_type": "scope_strings",
-        "scope_strings": ["doc:read"]
-    },
-    "expires_at": 1739697600
-}))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(example = json!({
+        "token_id": "tok_public_123",
+        "owner_id": "user_123",
+        "subject_binding": "subject",
+        "scopes": {
+            "scope_type": "scope_strings",
+            "scope_strings": ["doc:read"]
+        },
+        "expires_at": 1739697600
+    })))]
 pub struct TokenContext {
     /// Public token identifier (never the secret).
-    #[schema(min_length = 1, max_length = 58, example = "tok_public_123")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(min_length = 1, max_length = 58, example = "tok_public_123")
+    )]
     pub token_id: String,
 
     /// Owner of the token (UserId serialized as string to avoid cross-crate
     /// dep).
-    #[schema(min_length = 1, max_length = 58, example = "user_123")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(min_length = 1, max_length = 58, example = "user_123")
+    )]
     pub owner_id: String,
 
     /// Whether the token is bound to its owner as the evaluated subject or
@@ -45,9 +52,15 @@ pub struct TokenContext {
     /// Scoping configuration that restricts permissions.
     pub scopes: TokenScopeConfig,
 
-    /// Optional expiration timestamp (seconds since epoch).
+    /// Expiry of the validated token as JWT `exp` (RFC 7519 NumericDate: whole
+    /// seconds since the epoch), copied from the token unchanged. This is the
+    /// one `_at` field that is not an RFC 3339 millisecond instant, because it
+    /// carries the token's own claim value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = true, minimum = 0, example = 1739697600)]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(nullable = true, minimum = 0, example = 1739697600)
+    )]
     pub expires_at: Option<i64>,
 }
 

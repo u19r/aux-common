@@ -7,6 +7,8 @@ pub enum CapacityResource {
     PayloadBytes,
     Fairness,
     RangeProgress,
+    /// Every handler place of the host is taken.
+    Concurrency,
 }
 
 impl CapacityResource {
@@ -18,6 +20,7 @@ impl CapacityResource {
             Self::PayloadBytes => "payload_bytes",
             Self::Fairness => "fairness",
             Self::RangeProgress => "range_progress",
+            Self::Concurrency => "concurrency",
         }
     }
 }

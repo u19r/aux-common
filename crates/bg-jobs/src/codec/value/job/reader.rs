@@ -63,6 +63,7 @@ fn read_record(reader: &mut Reader<'_>) -> Result<JobRecordV1, StoreDataError> {
         retention_deadline: mutable.retention_deadline,
         deduplication: mutable.deduplication,
         revision: mutable.revision,
+        restarts: mutable.restarts,
     })
 }
 
@@ -128,6 +129,7 @@ struct RecordMutable {
     retention_deadline: Timestamp,
     deduplication: Option<Deduplication>,
     revision: u64,
+    restarts: u32,
 }
 
 fn read_record_mutable(reader: &mut Reader<'_>) -> Result<RecordMutable, StoreDataError> {
@@ -138,6 +140,7 @@ fn read_record_mutable(reader: &mut Reader<'_>) -> Result<RecordMutable, StoreDa
         retention_deadline: Timestamp::from_millis(reader.i64()?),
         deduplication: read_dedupe(reader)?,
         revision: reader.u64()?,
+        restarts: reader.u32()?,
     })
 }
 

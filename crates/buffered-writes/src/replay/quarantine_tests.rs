@@ -3,7 +3,7 @@ use bytes::Bytes;
 use sha2::{Digest as _, Sha256};
 
 use super::quarantine::ReplayQuarantine;
-use crate::{QuarantineReason, ReceivedEnvelope};
+use crate::{OperationId, QuarantineReason, QueueError, ReceivedEnvelope};
 
 const SQS_LIMIT: usize = 1024 * 1024;
 
@@ -56,4 +56,39 @@ fn given_small_poison_envelope_when_quarantined_then_record_keeps_it_whole() {
             .unwrap(),
         b"{}"
     );
+}
+
+#[test]
+fn given_any_queue_limit_when_quarantined_then_record_never_exceeds_it() {
+    let envelope = received(vec![b'x'; 300]);
+    let completed = vec![OperationId::try_new("op-1").unwrap()];
+    for completed_ids in [Vec::new(), completed] {
+        let quarantine =
+            ReplayQuarantine::from((&envelope, QuarantineReason::PermanentSinkFailure))
+                .with_completed(completed_ids);
+        let mut kept_whole_at = None;
+
+        for limit in 200..=1400 {
+            match quarantine.encode(limit) {
+                Err(QueueError::Permanent { .. }) => {}
+                Err(error) => panic!("unexpected error at limit {limit}: {error}"),
+                Ok(bytes) => {
+                    assert!(
+                        bytes.len() <= limit,
+                        "{} bytes at limit {limit}",
+                        bytes.len()
+                    );
+                    let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    if kept_whole_at.is_none() && record["truncated"] == false {
+                        kept_whole_at = Some(limit);
+                    }
+                }
+            }
+        }
+
+        assert!(
+            kept_whole_at.is_some(),
+            "the envelope fits whole within the sweep"
+        );
+    }
 }

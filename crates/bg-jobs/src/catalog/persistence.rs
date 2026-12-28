@@ -10,8 +10,9 @@ use crate::{
 
 impl<S: JobStore> JobSystem<S> {
     /// Initializes or advances the complete configured namespace manifest.
-    /// Equal-revision membership must agree; older workers fail closed.
-    /// An unchanged observation performs no native mutation.
+    /// Equal-revision membership must agree. A worker with an older manifest
+    /// leaves the newer one in place, so that a rollback can start. An
+    /// unchanged observation performs no native mutation.
     pub async fn initialize_catalog(&self) -> JobResult<(), S::Error> {
         let Some(manifest) = &self.configured_catalog else {
             return Ok(());
@@ -72,7 +73,7 @@ impl CatalogSnapshot {
     ) -> JobResult<Option<StoreTransaction>, S::Error> {
         if let Some(current) = &self.ledger {
             if current.manifest.revision() > manifest.revision() {
-                return Err(JobSystemError::CatalogConflict);
+                return Ok(None);
             }
             if current.manifest.revision() == manifest.revision() {
                 return if &current.manifest == manifest {

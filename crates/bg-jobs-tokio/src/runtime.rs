@@ -13,7 +13,11 @@ use bg_jobs::{
     store::{JobStore, StoreContractError},
 };
 
-use crate::scheduler::TokioWakeScheduler;
+use crate::{
+    constants::{DRIVE_HARD_LIMIT_SLACK, LOOP_PROGRESS_SLACK},
+    loop_health::LoopHealth,
+    scheduler::TokioWakeScheduler,
+};
 
 /// Errors found while composing a runtime and its store contract.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,8 +70,11 @@ pub enum WaitOutcome {
 /// Tokio-owned facade for routine background-job registration, enqueueing, and
 /// bounded driving.
 pub struct JobRuntime<S: JobStore> {
-    system: Arc<JobSystem<S>>,
+    pub(crate) system: Arc<JobSystem<S>>,
     budget: DriveBudget,
+    /// The budget with room for the longest registered handler.
+    pub(crate) loop_budget: DriveBudget,
+    pub(crate) health: LoopHealth,
     scheduler: Arc<dyn WakeScheduler>,
     clock: Arc<dyn crate::clock::JobClock>,
     safety_wake: Duration,
@@ -265,13 +272,23 @@ impl<S: JobStore> JobRuntime<S> {
     /// Builds one bounded request from the injected monotonic clock and drives
     /// the engine with the matching wall-clock value.
     pub async fn drive_once(&self) -> JobResult<DriveReport, S::Error> {
-        let monotonic = Arc::clone(&self.clock);
-        let request = self.budget.request_at(monotonic.monotonic_now())?;
-        self.system
-            .drive(request, self.clock.wall_now(), move || {
-                monotonic.monotonic_now()
-            })
-            .await
+        self.start_drive(&self.budget).await
+    }
+
+    /// Builds one drive that a task of its own can own.
+    pub(crate) fn start_drive(
+        &self,
+        budget: &DriveBudget,
+    ) -> impl Future<Output = JobResult<DriveReport, S::Error>> + Send + use<S> {
+        let system = Arc::clone(&self.system);
+        let clock = Arc::clone(&self.clock);
+        let request = budget.request_at(clock.monotonic_now());
+        async move {
+            let wall_now = clock.wall_now();
+            system
+                .drive(request?, wall_now, move || clock.monotonic_now())
+                .await
+        }
     }
 
     /// Requests cooperative shutdown. The current drive finishes its active
@@ -294,6 +311,14 @@ impl<S: JobStore> JobRuntime<S> {
     /// Calculates a bounded scheduler delay from a drive report and an
     /// optional application-owned wake hint.
     pub(crate) fn wake_delay(&self, report: &DriveReport, extra: WakeHint) -> Duration {
+        // Nothing could be started although work is due. Asking again at once
+        // would only read the same work again.
+        let is_blocked = report.stop_reason == DriveStopReason::Capacity
+            && report.counts.claimed == 0
+            && report.counts.lease_conflicts == 0;
+        if is_blocked && !matches!(extra, WakeHint::Now) {
+            return self.safety_wake;
+        }
         let hint = report.next_wake.earliest(extra);
         let delay = match hint {
             WakeHint::Now => Duration::ZERO,
@@ -356,61 +381,9 @@ impl<S: JobStore> JobRuntime<S> {
         self.wait_for_delay(delay).await
     }
 
-    /// Runs bounded drives until a cooperative shutdown request is observed.
-    /// Lost claims, unacknowledged commits or remote claim publications, and
-    /// transient store failures resume durable discovery after a bounded delay.
-    /// Permanent errors retain their original classification. Losing one
-    /// claim must not stop unrelated queued work.
-    ///
-    /// The loop owns only generic drive and wake mechanics. Product callers
-    /// can use [`Self::drive_once`] and [`Self::wait_for`] when they need to
-    /// merge an application-specific wake hint.
-    pub async fn run_until_shutdown(&self) -> JobResult<(), S::Error> {
-        loop {
-            let report = match self.drive_once().await {
-                Ok(report) => report,
-                Err(error) if Self::is_recoverable_drive_error(&error) => {
-                    if self
-                        .wait_for_delay(crate::constants::DRIVE_RECOVERY_WAKE)
-                        .await?
-                        == WaitOutcome::Shutdown
-                    {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            if report.stop_reason == DriveStopReason::Shutdown {
-                return Ok(());
-            }
-            if self.wait_for(&report, WakeHint::None).await? == WaitOutcome::Shutdown {
-                return Ok(());
-            }
-        }
-    }
-
-    fn is_recoverable_drive_error(error: &bg_jobs::JobSystemError<S::Error>) -> bool {
-        match error {
-            bg_jobs::JobSystemError::UnknownCommit
-            | bg_jobs::JobSystemError::LeaseLost
-            | bg_jobs::JobSystemError::ClaimPublicationUnacknowledged => true,
-            bg_jobs::JobSystemError::Store(error) => {
-                std::iter::successors(Some(error as &(dyn std::error::Error + 'static)), |cause| {
-                    cause.source()
-                })
-                .any(|cause| {
-                    matches!(
-                        cause.downcast_ref::<bg_jobs::store::StoreFailure>(),
-                        Some(
-                            bg_jobs::store::StoreFailure::Unavailable
-                                | bg_jobs::store::StoreFailure::Timeout
-                        )
-                    )
-                })
-            }
-            _ => false,
-        }
+    /// Tells whether the resident loop of this runtime still works.
+    pub fn drive_loop_state(&self) -> crate::DriveLoopState {
+        self.health.state()
     }
 
     /// Clones the raw engine handle for a deterministic test-profile probe.
@@ -491,6 +464,10 @@ impl<S: JobStore> JobRuntimeBuilder<S> {
             }
             .into());
         }
+        let loop_budget = self
+            .budget
+            .clone()
+            .waiting_for_handlers(self.catalog.longest_handler_timeout());
         let builder = JobSystemBuilder::new(self.store)
             .catalog(self.catalog)
             .namespace(namespace)
@@ -504,6 +481,10 @@ impl<S: JobStore> JobRuntimeBuilder<S> {
         };
         Ok(JobRuntime {
             system: Arc::new(system),
+            health: LoopHealth::new(
+                loop_budget.finish_after() + DRIVE_HARD_LIMIT_SLACK + LOOP_PROGRESS_SLACK,
+            ),
+            loop_budget,
             budget: self.budget,
             scheduler: self.scheduler,
             clock: self.clock,

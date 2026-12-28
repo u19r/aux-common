@@ -165,6 +165,7 @@ fn authn_identity_security_metric_names_match_expected_nist_surface() {
 fn given_all_metric_variants_when_names_are_registered_then_names_are_static_and_unique() {
     // Given every public metric variant is part of one bounded vocabulary.
     let counters = [
+        CounterMetric::RouteMetricDroppedTotal,
         CounterMetric::AnalyticsCompactionObjectsReadTotalMetric,
         CounterMetric::AnalyticsCompactionObjectsWrittenTotalMetric,
         CounterMetric::AnalyticsCompactionRunsTotalMetric,
@@ -198,6 +199,7 @@ fn given_all_metric_variants_when_names_are_registered_then_names_are_static_and
         CounterMetric::AuthzApiTokenContextTotal,
         CounterMetric::AuthzAxumDecisionTotal,
         CounterMetric::AuthzAxumErrorTotal,
+        CounterMetric::AuthzConfigPublicationStalledTotal,
         CounterMetric::AuthzJwtVerifyTotal,
         CounterMetric::AuthzProjectionOperationsTotal,
         CounterMetric::AuthzTokenContextDenyTotal,
@@ -221,6 +223,9 @@ fn given_all_metric_variants_when_names_are_registered_then_names_are_static_and
         CounterMetric::BgJobsLockSkipsTotalMetric,
         CounterMetric::BgJobsRunErrorsTotalMetric,
         CounterMetric::BgJobsRunsTotalMetric,
+        CounterMetric::KeyProviderSignFailuresTotal,
+        CounterMetric::ReadinessCheckFailuresTotal,
+        CounterMetric::BgJobsDeadLetteredTotal,
         CounterMetric::BgWorkerItemsProcessedTotalMetric,
         CounterMetric::BgWorkerLeaseConflictsTotalMetric,
         CounterMetric::BgWorkerProcessErrorsTotalMetric,
@@ -244,6 +249,7 @@ fn given_all_metric_variants_when_names_are_registered_then_names_are_static_and
         CounterMetric::MetricAuthnFraudReportTotal,
         CounterMetric::MetricAuthnRecoveryAttemptTotal,
         CounterMetric::MetricAuthnSessionAssuranceTotal,
+        CounterMetric::MetricAuthnSessionCleanupFailuresTotal,
         CounterMetric::MetricAuthnSupportInterventionTotal,
         CounterMetric::MetricBlocklistBatchWriteRetryExhaustedTotal,
         CounterMetric::MetricBlocklistBatchWriteRetryTotal,
@@ -380,6 +386,12 @@ fn given_all_metric_variants_when_names_are_registered_then_names_are_static_and
         GaugeMetric::CacheClusterActiveShards,
     ];
     let histograms = [
+        HistogramMetric::HttpStorageOperationDurationMs,
+        HistogramMetric::BufferedMeteringResponseReadyMs,
+        HistogramMetric::BufferedMeteringBatchAgeMs,
+        HistogramMetric::BufferedMeteringAdmissionMs,
+        HistogramMetric::BufferedMeteringDurationMs,
+        HistogramMetric::AxumHttpRequestsDurationMs,
         HistogramMetric::AnalyticsCompactionRuntimeMsMetric,
         HistogramMetric::AnalyticsIngestionTableRuntimeMsMetric,
         HistogramMetric::AnalyticsQueryRuntimeMsMetric,
@@ -391,9 +403,9 @@ fn given_all_metric_variants_when_names_are_registered_then_names_are_static_and
         HistogramMetric::BackfillLockAcquireLatencyMs,
         HistogramMetric::BgJobsRunDurationMsMetric,
         HistogramMetric::BgWorkerRunOnceMsMetric,
-        HistogramMetric::BillingCommandDurationSeconds,
-        HistogramMetric::BillingDueLagSeconds,
-        HistogramMetric::BillingProviderCallDurationSeconds,
+        HistogramMetric::BillingCommandDurationMs,
+        HistogramMetric::BillingDueLagMs,
+        HistogramMetric::BillingProviderCallDurationMs,
         HistogramMetric::BillingOperationUsageIngestionLagMs,
         HistogramMetric::BillingProviderPendingDurationMs,
         HistogramMetric::FoundationdbGetReadVersionLatencyMs,
@@ -423,6 +435,7 @@ fn given_all_metric_variants_when_names_are_registered_then_names_are_static_and
     ];
 
     let expected_counter_names = [
+        "route_metric_dropped_total",
         "analytics_compaction_objects_read_total",
         "analytics_compaction_objects_written_total",
         "analytics_compaction_runs_total",
@@ -456,6 +469,7 @@ fn given_all_metric_variants_when_names_are_registered_then_names_are_static_and
         "authz.api.token_context_total",
         "authz.axum.decision_total",
         "authz.axum.error_total",
+        "authz.config_publication.stalled_total",
         "authz.jwt.verify_total",
         "authz.projection.operations_total",
         "authz.token_context_deny_total",
@@ -479,6 +493,9 @@ fn given_all_metric_variants_when_names_are_registered_then_names_are_static_and
         "bg.jobs.lock.skips.total",
         "bg.jobs.run.errors.total",
         "bg.jobs.runs.total",
+        "key.provider.sign.failures.total",
+        "readiness.check.failures.total",
+        "bg.jobs.dead.lettered.total",
         "bg.worker.items.processed.total",
         "bg.worker.lease.conflicts.total",
         "bg.worker.process.errors.total",
@@ -502,6 +519,7 @@ fn given_all_metric_variants_when_names_are_registered_then_names_are_static_and
         "authn.fraud_report_total",
         "authn.recovery_attempt_total",
         "authn.session_assurance_total",
+        "authn_session_cleanup_failures_total",
         "authn.support_intervention_total",
         "blocklist.batch_write_retry_exhausted_total",
         "blocklist.batch_write_retry_total",
@@ -638,6 +656,12 @@ fn given_all_metric_variants_when_names_are_registered_then_names_are_static_and
         "cache.cluster.active.shards",
     ];
     let expected_histogram_names = [
+        "http_storage_operation_duration_ms",
+        "buffered_metering_response_ready_ms",
+        "buffered_metering_batch_age_ms",
+        "buffered_metering_admission_ms",
+        "buffered_metering_duration_ms",
+        "axum_http_requests_duration_ms",
         "analytics_compaction_runtime_ms",
         "analytics_ingestion_table_runtime_ms",
         "analytics_query_runtime_ms",
@@ -649,9 +673,9 @@ fn given_all_metric_variants_when_names_are_registered_then_names_are_static_and
         "backfill.lock.acquire.latency.ms",
         "bg.jobs.run.duration.ms",
         "bg.worker.run.once.ms",
-        "billing_command_duration_seconds",
-        "billing_due_lag_seconds",
-        "billing_provider_call_duration_seconds",
+        "billing_command_duration_ms",
+        "billing_due_lag_ms",
+        "billing_provider_call_duration_ms",
         "billing_operation_usage_ingestion_lag_ms",
         "billing_provider_pending_duration_ms",
         "foundationdb.get.read.version.latency.ms",
@@ -712,4 +736,12 @@ fn given_all_metric_variants_when_names_are_registered_then_names_are_static_and
         let unique_names: HashSet<_> = names.iter().copied().collect();
         assert_eq!(unique_names.len(), names.len());
     }
+}
+
+#[test]
+fn given_session_cleanup_failure_counter_when_named_then_export_name_is_stable() {
+    assert_eq!(
+        CounterMetric::MetricAuthnSessionCleanupFailuresTotal.name(),
+        "authn_session_cleanup_failures_total"
+    );
 }

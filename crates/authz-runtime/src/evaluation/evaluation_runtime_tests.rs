@@ -24,8 +24,8 @@ fn given_compiled_permission_and_role_masks_when_evaluating_actions_then_denies_
     let mut permissions = PermissionBits::default();
     permissions.set(0);
     permissions.set(1);
-    let mut checked_roles = RoleBits::default();
-    checked_roles.set(0);
+    let mut candidate_roles = RoleBits::default();
+    candidate_roles.set(0);
 
     // When the public action-policy boundary evaluates each compiled
     // descriptor.
@@ -34,7 +34,7 @@ fn given_compiled_permission_and_role_masks_when_evaluating_actions_then_denies_
         "document",
         "read",
         &permissions,
-        &checked_roles,
+        &candidate_roles,
         true,
     );
     let write = action_policy_decision_bits(
@@ -42,7 +42,7 @@ fn given_compiled_permission_and_role_masks_when_evaluating_actions_then_denies_
         "document",
         "write",
         &permissions,
-        &checked_roles,
+        &candidate_roles,
         true,
     );
     let inspect = action_policy_decision_bits(
@@ -50,7 +50,7 @@ fn given_compiled_permission_and_role_masks_when_evaluating_actions_then_denies_
         "document",
         "inspect",
         &PermissionBits::default(),
-        &checked_roles,
+        &candidate_roles,
         true,
     );
     let uncatalogued = action_policy_decision_bits(
@@ -58,7 +58,7 @@ fn given_compiled_permission_and_role_masks_when_evaluating_actions_then_denies_
         "document",
         "delete",
         &permissions,
-        &checked_roles,
+        &candidate_roles,
         true,
     );
 
@@ -207,14 +207,14 @@ fn given_valid_scope_when_resolving_repeatedly_then_cached_policy_path_allocates
         let output = Command::new(test_executable)
             .arg("--exact")
             .arg(
-                "evaluation_runtime_tests::given_valid_scope_when_resolving_repeatedly_then_cached_policy_path_allocates_nothing",
+                "evaluation::evaluation_runtime_tests::given_valid_scope_when_resolving_repeatedly_then_cached_policy_path_allocates_nothing",
             )
             .arg("--test-threads=1")
             .env(ISOLATED_ALLOC_GUARD_ENV, "1")
             .output()
             .expect("run isolated allocation guard");
         assert!(
-            output.status.success(),
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "isolated allocation guard failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -272,7 +272,6 @@ fn given_built_runtime_when_reading_public_configuration_then_original_catalog_i
 
 fn runtime_with_compiled_action_masks() -> EvaluationRuntime {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![ResourceType {
             id: "document".to_string(),
             name: "Document".to_string(),
@@ -293,13 +292,11 @@ fn runtime_with_compiled_action_masks() -> EvaluationRuntime {
                 resource_type: "document".to_string(),
                 action_name: "inspect".to_string(),
                 scopes: vec![Scope::Tenant],
-                limit: None,
             }],
             not_actions: vec![RoleActionRef {
                 resource_type: "document".to_string(),
                 action_name: "write".to_string(),
                 scopes: vec![Scope::Tenant],
-                limit: None,
             }],
             assignment_policy: permanent_assignment_policy(),
         }],
@@ -313,8 +310,7 @@ fn runtime_with_compiled_action_masks() -> EvaluationRuntime {
     let validated = config
         .into_validated()
         .expect("valid runtime configuration");
-    let bundle = authz_cedar::compile_policy_bundle(&validated, 1).expect("compiled policy bundle");
-    EvaluationRuntime::build(validated, &bundle).expect("evaluation runtime")
+    EvaluationRuntime::compile(validated, 1).expect("evaluation runtime")
 }
 
 fn action(name: &str) -> ActionDefinition {

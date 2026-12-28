@@ -24,12 +24,22 @@ pub enum QueueOutcome {
     RetryAfter(Duration),
 }
 
+/// A call to the queue itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueCall {
+    Receive,
+    Renew,
+    Settle,
+}
+
 /// Adapter for an existing leased queue transport and its business handler.
 ///
 /// Receive at most one leased delivery per worker. Report diagnostic errors in
 /// the adapter; return the retry delay for receive failures. A failed handler
 /// or renewal leaves the delivery unsettled so its transport lease can expire.
-/// Cancelling receive or execute must leave unfinished work recoverable.
+/// The consumer drops a receive, renewal or settlement that takes too long, and
+/// an execute at the time limit of its message. Dropping each of them must
+/// leave unfinished work recoverable.
 pub trait QueueWorker: Send + Sync + 'static {
     type Message: Send + Sync + 'static;
 
@@ -42,4 +52,15 @@ pub trait QueueWorker: Send + Sync + 'static {
         message: &Self::Message,
         outcome: QueueOutcome,
     ) -> impl Future<Output = ()> + Send;
+
+    /// Longest that `execute` may take for this message. It must exceed the
+    /// longest honest run.
+    fn time_limit(&self, message: &Self::Message) -> Duration;
+
+    /// Reports an `execute` that was dropped at its time limit, and settles its
+    /// message.
+    fn settlement_after_cut(&self, message: &Self::Message) -> QueueOutcome;
+
+    /// Reports a call to the queue that was dropped at its own limit.
+    fn observe_cut_call(&self, call: QueueCall);
 }

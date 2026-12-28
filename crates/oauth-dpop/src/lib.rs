@@ -20,13 +20,14 @@ pub use proof::{DpopValidationInput, ValidatedDpopProof};
 pub use target_uri::DpopTargetUri;
 
 mod challenge;
-pub use challenge::ResourceChallenge;
+pub use challenge::{InvalidTokenCause, ResourceChallenge};
 
+#[cfg(test)]
+mod challenge_tests;
 #[cfg(test)]
 mod presenter_tests;
 #[cfg(test)]
 mod proof_tests;
-#[cfg(test)]
 #[cfg(test)]
 mod target_uri_tests;
 #[cfg(any(test, feature = "test-support"))]

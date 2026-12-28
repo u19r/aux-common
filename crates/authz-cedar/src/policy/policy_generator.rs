@@ -7,16 +7,35 @@ use cedar_policy::{
     EntityId, EntityTypeName, EntityUid, Policy, PolicyId, PolicySet, SlotId, Template,
 };
 
-use super::constants::ORG_SCOPE_GUARD;
-use crate::CedarError;
+use crate::{
+    CedarError, PUBLIC_READ_ACTION,
+    constants::{ORG_SCOPE_GUARD, PUBLIC_SCOPE_GUARD},
+    schema::to_pascal_case,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct PolicyShapeKey {
-    effect: String,
-    action_operator: String,
-    action_ident: String,
-    resource_entity: String,
-    condition_clause: String,
+/// What a generated policy does. A deny belongs to the role alone, so only a
+/// permit names the authority that a key must carry to use it.
+#[derive(Clone, Copy)]
+enum PolicyRule<'a> {
+    Permit(TokenAuthority<'a>),
+    Forbid,
+}
+
+impl PolicyRule<'_> {
+    const fn effect(self) -> &'static str {
+        match self {
+            Self::Permit(_) => "permit",
+            Self::Forbid => "forbid",
+        }
+    }
+}
+
+/// The authority that a key must carry for a permit to apply to it.
+#[derive(Clone, Copy)]
+enum TokenAuthority<'a> {
+    Permission(&'a str),
+    RoleAction,
+    PublicRead,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,18 +123,16 @@ impl PolicyDocument {
 
 struct PolicyDocumentBuilder {
     document: PolicyDocument,
-    group_index: HashMap<PolicyShapeKey, usize>,
+    group_by_template_text: HashMap<String, usize>,
     next_policy_idx: usize,
-    next_template_idx: usize,
 }
 
 impl PolicyDocumentBuilder {
     fn new() -> Self {
         Self {
             document: PolicyDocument::empty(),
-            group_index: HashMap::new(),
+            group_by_template_text: HashMap::new(),
             next_policy_idx: 0,
-            next_template_idx: 0,
         }
     }
 
@@ -123,88 +140,40 @@ impl PolicyDocumentBuilder {
         self.document
     }
 
-    fn add_role_policy(
-        &mut self,
-        role_id: &str,
-        effect: &str,
-        action_ident: &str,
-        resource_entity: &str,
-        condition_clause: &str,
-    ) {
-        self.add_role_policy_with_operator(
-            role_id,
-            effect,
-            "==",
-            action_ident,
-            resource_entity,
-            condition_clause,
-        );
-    }
-
-    fn add_role_policy_with_operator(
-        &mut self,
-        role_id: &str,
-        effect: &str,
-        action_operator: &str,
-        action_ident: &str,
-        resource_entity: &str,
-        condition_clause: &str,
-    ) {
-        let key = PolicyShapeKey {
-            effect: effect.to_string(),
-            action_operator: action_operator.to_string(),
-            action_ident: action_ident.to_string(),
-            resource_entity: resource_entity.to_string(),
-            condition_clause: condition_clause.to_string(),
+    fn add_role_policy(&mut self, role_id: &str, template_text: String) {
+        let policy_id = self.next_policy_id();
+        let groups = &mut self.document.template_groups;
+        let group_idx = match self.group_by_template_text.get(&template_text) {
+            Some(group_idx) => *group_idx,
+            None => {
+                let group_idx = groups.len();
+                groups.push(TemplateGroup {
+                    template_id: format!("tpl_{group_idx}"),
+                    template_text: template_text.clone(),
+                    links: Vec::new(),
+                });
+                self.group_by_template_text.insert(template_text, group_idx);
+                group_idx
+            }
         };
-        let group_idx = if let Some(group_idx) = self.group_index.get(&key).copied() {
-            group_idx
-        } else {
-            let template_id = format!("tpl_{}", self.next_template_idx);
-            self.next_template_idx += 1;
-            let template_text = build_template_text(
-                effect,
-                action_operator,
-                action_ident,
-                resource_entity,
-                condition_clause,
-            );
-            self.document.template_groups.push(TemplateGroup {
-                template_id,
-                template_text,
-                links: Vec::new(),
-            });
-            let group_idx = self.document.template_groups.len() - 1;
-            self.group_index.insert(key, group_idx);
-            group_idx
-        };
-
-        self.document.template_groups[group_idx]
-            .links
-            .push(TemplateLinkEntry {
-                policy_id: format!("pol_{}", self.next_policy_idx),
-                role_id: role_id.to_string(),
-            });
-        self.next_policy_idx += 1;
-    }
-
-    fn add_static_policy(
-        &mut self,
-        effect: &str,
-        action_ident: &str,
-        resource_entity: &str,
-        condition_clause: &str,
-    ) {
-        self.document.static_policies.push(StaticPolicyEntry {
-            policy_id: format!("pol_{}", self.next_policy_idx),
-            policy_text: build_static_policy_text(
-                effect,
-                action_ident,
-                resource_entity,
-                condition_clause,
-            ),
+        groups[group_idx].links.push(TemplateLinkEntry {
+            policy_id,
+            role_id: role_id.to_string(),
         });
+    }
+
+    fn add_static_policy(&mut self, policy_text: String) {
+        let policy_id = self.next_policy_id();
+        self.document.static_policies.push(StaticPolicyEntry {
+            policy_id,
+            policy_text,
+        });
+    }
+
+    fn next_policy_id(&mut self) -> String {
+        let policy_id = format!("pol_{}", self.next_policy_idx);
         self.next_policy_idx += 1;
+        policy_id
     }
 }
 
@@ -237,257 +206,171 @@ fn build_policy_document(
     resource_filter: Option<&str>,
 ) -> Result<PolicyDocument, CedarError> {
     let step_up = StepUpPolicyLookup::new(config);
+    let permissions = config
+        .permissions
+        .iter()
+        .map(|permission| (permission.id.as_str(), permission))
+        .collect::<HashMap<_, _>>();
+    let is_selected =
+        |resource_type: &str| resource_filter.is_none_or(|selected| selected == resource_type);
     let mut builder = PolicyDocumentBuilder::new();
 
     for role in &config.roles {
         for permission_entry in &role.permissions {
-            let permission = config
-                .permissions
-                .iter()
-                .find(|permission| permission.id == permission_entry.permission_id.as_str())
-                .ok_or_else(|| {
-                    CedarError::policy_generation(format!(
-                        "permission not found: {}",
-                        permission_entry.permission_id.as_str()
-                    ))
-                })?;
-            append_scoped_action_policies(
-                &mut builder,
-                role,
-                permission_entry.scopes.as_slice(),
-                permission.actions.as_slice(),
-                "permit",
-                &step_up,
-                resource_filter,
-            );
-
-            append_scoped_action_policies(
-                &mut builder,
-                role,
-                permission_entry.scopes.as_slice(),
-                permission.not_actions.as_slice(),
-                "forbid",
-                &step_up,
-                resource_filter,
-            );
+            let permission_id = permission_entry.permission_id.as_str();
+            let permission = permissions.get(permission_id).ok_or_else(|| {
+                CedarError::policy_generation(format!("permission not found: {permission_id}"))
+            })?;
+            let permit = PolicyRule::Permit(TokenAuthority::Permission(permission_id));
+            for (rule, action_refs) in [
+                (permit, &permission.actions),
+                (PolicyRule::Forbid, &permission.not_actions),
+            ] {
+                for action_ref in action_refs {
+                    if is_selected(&action_ref.resource_type) {
+                        append_scoped_policies(
+                            &mut builder,
+                            &role.id,
+                            rule,
+                            &action_ref.resource_type,
+                            &action_ref.action_name,
+                            permission_entry.scopes.as_slice(),
+                            &step_up,
+                        );
+                    }
+                }
+            }
         }
 
-        append_scoped_role_action_policies(
-            &mut builder,
-            role,
-            role.actions.as_slice(),
-            "permit",
-            &step_up,
-            resource_filter,
-        );
-
-        append_scoped_role_action_policies(
-            &mut builder,
-            role,
-            role.not_actions.as_slice(),
-            "forbid",
-            &step_up,
-            resource_filter,
-        );
+        for (rule, action_refs) in [
+            (
+                PolicyRule::Permit(TokenAuthority::RoleAction),
+                &role.actions,
+            ),
+            (PolicyRule::Forbid, &role.not_actions),
+        ] {
+            for action_ref in action_refs {
+                if is_selected(&action_ref.resource_type) {
+                    append_scoped_policies(
+                        &mut builder,
+                        &role.id,
+                        rule,
+                        &action_ref.resource_type,
+                        &action_ref.action_name,
+                        action_ref.scopes.as_slice(),
+                        &step_up,
+                    );
+                }
+            }
+        }
     }
 
-    for rt in &config.resource_types {
-        if resource_filter.is_some_and(|resource_type| resource_type != rt.id) {
+    for resource_type in &config.resource_types {
+        if !is_selected(&resource_type.id)
+            || !resource_type
+                .actions
+                .iter()
+                .any(|action| action.name == PUBLIC_READ_ACTION)
+        {
             continue;
         }
-        if !rt.actions.iter().any(|action| action.name == "read") {
-            continue;
-        }
-        let resource_entity = crate::schema::to_pascal_case(&rt.id);
-        let action_id = format!("{}:read", rt.id);
         let mut conditions = vec![
-            "resource has is_public && resource.is_public == true".to_string(),
-            token_guard_expr(&action_id),
+            PUBLIC_SCOPE_GUARD.to_string(),
+            token_guard_expr(TokenAuthority::PublicRead),
         ];
-        if let Some(step_up_guard) = step_up.guard_expr(&rt.id, "read") {
-            conditions.push(step_up_guard);
-        }
-        let condition_clause = build_condition_clause(&conditions);
-        builder.add_static_policy(
+        conditions.extend(step_up.guard_expr(&resource_type.id, PUBLIC_READ_ACTION));
+        builder.add_static_policy(policy_text(
             "permit",
-            &format!(
-                "Authz::Action::{}",
-                cedar_string_literal(&format!("{}:read", rt.id))
-            ),
-            resource_entity.as_str(),
-            condition_clause.as_str(),
-        );
+            "principal",
+            &resource_type.id,
+            PUBLIC_READ_ACTION,
+            &conditions,
+        ));
     }
 
     Ok(builder.build())
 }
 
-fn append_scoped_action_policies(
+fn append_scoped_policies(
     builder: &mut PolicyDocumentBuilder,
-    role: &authz_types::Role,
+    role_id: &str,
+    rule: PolicyRule<'_>,
+    resource_type: &str,
+    action_name: &str,
     scopes: &[Scope],
-    action_refs: &[authz_types::PermissionActionRef],
-    effect: &str,
     step_up: &StepUpPolicyLookup<'_>,
-    resource_filter: Option<&str>,
 ) {
-    for action_ref in action_refs {
-        if resource_filter.is_some_and(|resource_type| resource_type != action_ref.resource_type) {
-            continue;
+    for scope in scopes {
+        let mut conditions = Vec::with_capacity(3);
+        conditions.extend(scope_guard_expr(rule, scope, role_id));
+        if let PolicyRule::Permit(authority) = rule {
+            conditions.push(token_guard_expr(authority));
+            conditions.extend(step_up.guard_expr(resource_type, action_name));
         }
-        let action_ident = format!(
-            "Authz::Action::{}",
-            cedar_string_literal(&format!(
-                "{}:{}",
-                action_ref.resource_type, action_ref.action_name
-            ))
+        builder.add_role_policy(
+            role_id,
+            policy_text(
+                rule.effect(),
+                "principal in ?principal",
+                resource_type,
+                action_name,
+                &conditions,
+            ),
         );
-        let action_id = format!("{}:{}", action_ref.resource_type, action_ref.action_name);
-
-        for scope in scopes {
-            let mut conditions = Vec::new();
-            if let Some(scope_guard) = scope_guard_expr(scope, &role.id) {
-                conditions.push(scope_guard);
-            }
-            conditions.push(token_guard_expr(&action_id));
-            if effect == "permit"
-                && let Some(step_up_guard) =
-                    step_up.guard_expr(&action_ref.resource_type, &action_ref.action_name)
-            {
-                conditions.push(step_up_guard);
-            }
-
-            let resource_entity = crate::schema::to_pascal_case(&action_ref.resource_type);
-            let condition_clause = build_condition_clause(&conditions);
-            builder.add_role_policy(
-                role.id.as_str(),
-                effect,
-                action_ident.as_str(),
-                resource_entity.as_str(),
-                condition_clause.as_str(),
-            );
-        }
     }
 }
 
-fn append_scoped_role_action_policies(
-    builder: &mut PolicyDocumentBuilder,
-    role: &authz_types::Role,
-    action_refs: &[authz_types::RoleActionRef],
+fn policy_text(
     effect: &str,
-    step_up: &StepUpPolicyLookup<'_>,
-    resource_filter: Option<&str>,
-) {
-    for action_ref in action_refs {
-        if resource_filter.is_some_and(|resource_type| resource_type != action_ref.resource_type) {
-            continue;
-        }
-        let action_ident = format!(
-            "Authz::Action::{}",
-            cedar_string_literal(&format!(
-                "{}:{}",
-                action_ref.resource_type, action_ref.action_name
-            ))
-        );
-        let action_id = format!("{}:{}", action_ref.resource_type, action_ref.action_name);
-
-        for scope in &action_ref.scopes {
-            let mut conditions = Vec::new();
-            if let Some(scope_guard) = scope_guard_expr(scope, &role.id) {
-                conditions.push(scope_guard);
-            }
-            conditions.push(token_guard_expr(&action_id));
-            if effect == "permit"
-                && let Some(step_up_guard) =
-                    step_up.guard_expr(&action_ref.resource_type, &action_ref.action_name)
-            {
-                conditions.push(step_up_guard);
-            }
-
-            let resource_entity = crate::schema::to_pascal_case(&action_ref.resource_type);
-            let condition_clause = build_condition_clause(&conditions);
-            builder.add_role_policy(
-                role.id.as_str(),
-                effect,
-                action_ident.as_str(),
-                resource_entity.as_str(),
-                condition_clause.as_str(),
-            );
-        }
-    }
-}
-
-fn build_template_text(
-    effect: &str,
-    action_operator: &str,
-    action_ident: &str,
-    resource_entity: &str,
-    condition_clause: &str,
+    principal_clause: &str,
+    resource_type: &str,
+    action_name: &str,
+    conditions: &[String],
 ) -> String {
+    let action = cedar_string_literal(&format!("{resource_type}:{action_name}"));
+    let resource_entity = to_pascal_case(resource_type);
+    let condition_clause = condition_clause(conditions);
     format!(
         r#"{effect}(
-  principal in ?principal,
-  action {action_operator} {action_ident},
+  {principal_clause},
+  action == Authz::Action::{action},
   resource is Authz::{resource_entity}
-) {condition_clause};"#
+){condition_clause};"#
     )
 }
 
-fn build_static_policy_text(
-    effect: &str,
-    action_ident: &str,
-    resource_entity: &str,
-    condition_clause: &str,
-) -> String {
-    format!(
-        r#"{effect}(
-  principal,
-  action == {action_ident},
-  resource is Authz::{resource_entity}
-) {condition_clause};"#
-    )
-}
-
-fn scope_guard_expr(scope: &Scope, role_id: &str) -> Option<String> {
-    let guard = match scope {
+/// The condition under which an entry's scope covers the resource, or nothing
+/// for a tenant-wide entry.
+///
+/// A deny also holds when the resource lacks the attribute that decides the
+/// scope: what cannot be ruled out is refused. `DenyScopeFacts` in
+/// `authz-runtime` applies the same rule before Cedar runs.
+fn scope_guard_expr(rule: PolicyRule<'_>, scope: &Scope, role_id: &str) -> Option<String> {
+    let (attribute, guard) = match scope {
         Scope::Tenant => return None,
         Scope::Resource { .. } => return Some(resource_scope_guard_expr(role_id)),
-        // The principal's org comes from its org membership. A role granted on
-        // this exact resource also satisfies its own org scope there; that
-        // grant is per role, so it never widens another role's org scope.
-        Scope::Org => {
-            return Some(balanced_boolean_expr(
-                &[
-                    format!("({ORG_SCOPE_GUARD})"),
-                    resource_scope_guard_expr(role_id),
-                ],
-                "||",
-            ));
-        }
-        Scope::Group => {
-            "resource has group_id && principal has group_id && resource.group_id == \
-             principal.group_id"
-        }
-        Scope::Own => "resource has owner_id && resource.owner_id == principal.id",
-        Scope::Shared => "resource has shared_with && resource.shared_with.contains(principal.id)",
-        Scope::Public => "resource has is_public && resource.is_public == true",
-        Scope::OrgRelationship => {
-            "resource has org_parents && principal has org_id && \
-             resource.org_parents.contains(principal.org_id)"
-        }
-        Scope::GroupRelationship => {
-            "resource has group_parents && principal has group_id && \
-             resource.group_parents.contains(principal.group_id)"
-        }
+        Scope::Org => ("org_id", ORG_SCOPE_GUARD),
+        Scope::Public => ("is_public", PUBLIC_SCOPE_GUARD),
     };
-    Some(guard.to_string())
+    let mut alternatives = Vec::with_capacity(3);
+    if matches!(rule, PolicyRule::Forbid) {
+        alternatives.push(format!("!(resource has {attribute})"));
+    }
+    alternatives.push(format!("({guard})"));
+    // The principal's orgs come from its org membership. A role granted on
+    // this exact resource also satisfies its own org scope there; that grant
+    // is per role, so it never widens another role's org scope.
+    if matches!(scope, Scope::Org) {
+        alternatives.push(resource_scope_guard_expr(role_id));
+    }
+    Some(balanced_boolean_expr(&alternatives, "||"))
 }
 
-fn build_condition_clause(conditions: &[String]) -> String {
+fn condition_clause(conditions: &[String]) -> String {
     if conditions.is_empty() {
         return String::new();
     }
-    format!("when {{ {} }}", balanced_boolean_expr(conditions, "&&"))
+    format!(" when {{ {} }}", balanced_boolean_expr(conditions, "&&"))
 }
 
 pub(super) fn balanced_boolean_expr(expressions: &[String], operator: &str) -> String {
@@ -534,7 +417,7 @@ fn cedar_string_literal(value: &str) -> String {
     literal
 }
 
-fn token_guard_expr(action_id: &str) -> String {
+fn token_guard_expr(authority: TokenAuthority<'_>) -> String {
     let token_present = authz_ctx_field("token_present");
     let token_valid = authz_ctx_field("token_valid");
     let token_filter_enabled = authz_ctx_field("token_resource_filter_enabled");
@@ -542,8 +425,6 @@ fn token_guard_expr(action_id: &str) -> String {
     let token_org_present = authz_ctx_field("token_org_id_present");
     let token_org_id = authz_ctx_field("token_org_id");
     let token_owner_orgs = authz_ctx_field("token_owner_org_ids");
-    let allowed_actions = authz_ctx_field("allowed_actions");
-    let action_literal = cedar_string_literal(action_id);
     let resource_filter_guard = format!("(!{token_filter_enabled} || resource in {token_filter})");
     let org_match = balanced_boolean_expr(
         &[
@@ -559,11 +440,27 @@ fn token_guard_expr(action_id: &str) -> String {
             token_valid,
             resource_filter_guard,
             org_guard,
-            format!("{allowed_actions}.contains({action_literal})"),
+            token_authority_expr(authority),
         ],
         "&&",
     );
     balanced_boolean_expr(&[format!("!{token_present}"), token_required], "||")
+}
+
+/// A key uses a permit only through the authority that the permit came from.
+/// Naming the permission keeps the scope of one permission from serving a key
+/// that holds only another permission with the same action.
+fn token_authority_expr(authority: TokenAuthority<'_>) -> String {
+    match authority {
+        TokenAuthority::Permission(permission_id) => format!(
+            "({} || {}.contains({}))",
+            authz_ctx_field("token_is_full_access"),
+            authz_ctx_field("token_permission_ids"),
+            cedar_string_literal(permission_id)
+        ),
+        TokenAuthority::RoleAction => authz_ctx_field("token_is_full_access"),
+        TokenAuthority::PublicRead => authz_ctx_field("token_allows_public_read"),
+    }
 }
 
 fn resource_scope_guard_expr(role_id: &str) -> String {

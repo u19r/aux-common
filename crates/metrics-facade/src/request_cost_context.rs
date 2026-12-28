@@ -3,6 +3,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 #[cfg(feature = "request-cost")]
+use futures_util::future::{Either, FutureExt as _};
+
+#[cfg(feature = "request-cost")]
 use super::request_cost::{REQUEST_COST_COLLECTOR, RequestCostCollectorHandle};
 
 /// Captures an existing collector for work executed by a shared worker.
@@ -23,18 +26,20 @@ impl RequestCostContext {
 
     pub fn scope<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
         #[cfg(feature = "request-cost")]
-        let collector = self.collector.clone();
-        #[cfg(feature = "request-cost")]
-        let work = self.collector.as_ref().and_then(RequestCostWork::reserve);
-        async move {
-            #[cfg(feature = "request-cost")]
-            {
-                if let (Some(_work), Some(collector)) = (work, collector) {
-                    return REQUEST_COST_COLLECTOR.scope(collector, future).await;
-                }
+        {
+            // Choose the scope before spawning. An async wrapper would store
+            // the entire child twice, as a capture and as the awaited future.
+            match self.collector.as_ref().and_then(RequestCostWork::reserve) {
+                Some(work) => Either::Left(
+                    REQUEST_COST_COLLECTOR
+                        .scope(Arc::clone(&work.0), future)
+                        .inspect(move |_| drop(work)),
+                ),
+                None => Either::Right(future),
             }
-            future.await
         }
+        #[cfg(not(feature = "request-cost"))]
+        future
     }
 }
 

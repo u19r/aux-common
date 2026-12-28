@@ -6,6 +6,7 @@
 //! know private AuxFn row formats.
 
 mod access;
+mod constants;
 mod enrichment;
 mod error;
 mod evaluation;

@@ -43,6 +43,47 @@ pub(crate) fn nested_array_value(depth: usize) -> ciborium::value::Value {
     }
 }
 
+/// Signs a ceremony with the key behind both fixtures.
+pub(crate) fn sign_ceremony(authenticator_data: &[u8], client_data: &[u8]) -> Vec<u8> {
+    let signing_key = SigningKey::from_bytes((&[42_u8; 32]).into()).expect("signing key");
+    let mut signed = authenticator_data.to_vec();
+    signed.extend_from_slice(&Sha256::digest(client_data));
+    let signature: Signature = signing_key.sign(&signed);
+    signature.to_der().as_bytes().to_vec()
+}
+
+/// Sets the ED flag and appends `extension_data`.
+pub(crate) fn with_extension_data(authenticator_data: &[u8], extension_data: &[u8]) -> Vec<u8> {
+    let mut extended = authenticator_data.to_vec();
+    extended[32] |= 0x80;
+    extended.extend_from_slice(extension_data);
+    extended
+}
+
+pub(crate) fn attestation_object(
+    format: &str,
+    statement: Vec<(&str, ciborium::value::Value)>,
+    authenticator_data: Vec<u8>,
+) -> Vec<u8> {
+    use ciborium::value::Value;
+
+    let statement = statement
+        .into_iter()
+        .map(|(name, value)| (Value::Text(name.into()), value))
+        .collect();
+    let object = Value::Map(vec![
+        (Value::Text("fmt".into()), Value::Text(format.into())),
+        (Value::Text("attStmt".into()), Value::Map(statement)),
+        (
+            Value::Text("authData".into()),
+            Value::Bytes(authenticator_data),
+        ),
+    ]);
+    let mut encoded = Vec::new();
+    ciborium::ser::into_writer(&object, &mut encoded).expect("encode attestation");
+    encoded
+}
+
 pub(crate) struct AssertionFixture {
     pub(crate) client_data: Vec<u8>,
     pub(crate) authenticator_data: Vec<u8>,
@@ -64,14 +105,12 @@ pub(crate) fn assertion_fixture() -> AssertionFixture {
     let mut authenticator_data = Vec::new();
     authenticator_data.extend_from_slice(&rp_id_hash);
     authenticator_data.extend_from_slice(&[0x01, 0, 0, 0, 5]);
-    let mut signed = authenticator_data.clone();
-    signed.extend_from_slice(&Sha256::digest(&client_data));
-    let signature: Signature = signing_key.sign(&signed);
+    let signature = sign_ceremony(&authenticator_data, &client_data);
 
     AssertionFixture {
         client_data,
         authenticator_data,
-        signature: signature.to_der().as_bytes().to_vec(),
+        signature,
         cose,
         rp_id_hash,
     }
@@ -91,12 +130,12 @@ pub(crate) fn assertion_policy(fixture: &AssertionFixture) -> RpPolicy {
 pub(crate) struct AttestationFixture {
     pub(crate) client_data: Vec<u8>,
     pub(crate) attestation_object: Vec<u8>,
+    pub(crate) authenticator_data: Vec<u8>,
+    pub(crate) cose: Vec<u8>,
     pub(crate) rp_id_hash: [u8; 32],
 }
 
 pub(crate) fn attestation_fixture() -> AttestationFixture {
-    use ciborium::value::Value;
-
     let signing_key = SigningKey::from_bytes((&[42_u8; 32]).into()).expect("signing key");
     let point = signing_key.verifying_key().to_sec1_point(false);
     let x = point.x().expect("x");
@@ -110,19 +149,14 @@ pub(crate) fn attestation_fixture() -> AttestationFixture {
     auth_data.extend_from_slice(&(10_u16.to_be_bytes()));
     auth_data.extend_from_slice(b"credential");
     auth_data.extend_from_slice(&cose);
-    let attestation = Value::Map(vec![
-        (Value::Text("fmt".into()), Value::Text("none".into())),
-        (Value::Text("attStmt".into()), Value::Map(Vec::new())),
-        (Value::Text("authData".into()), Value::Bytes(auth_data)),
-    ]);
-    let mut attestation_object = Vec::new();
-    ciborium::ser::into_writer(&attestation, &mut attestation_object).expect("encode attestation");
     let client_data = br#"{"origin":"https://example.test","crossOrigin":false,"challenge":"AAAAAAAAAAAAAAAAAAAAAA","type":"webauthn.create"}"#
         .to_vec();
 
     AttestationFixture {
         client_data,
-        attestation_object,
+        attestation_object: attestation_object("none", Vec::new(), auth_data.clone()),
+        authenticator_data: auth_data,
+        cose,
         rp_id_hash,
     }
 }

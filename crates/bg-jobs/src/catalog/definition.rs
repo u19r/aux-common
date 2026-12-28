@@ -45,6 +45,11 @@ impl JobCatalog {
         self.manifest.as_ref()
     }
 
+    /// Returns the longest timeout of the registered handlers.
+    pub fn longest_handler_timeout(&self) -> std::time::Duration {
+        self.registry.longest_timeout()
+    }
+
     /// Registers a typed handler specification and returns its enqueue handle.
     pub fn register<T: 'static, H>(
         &mut self,

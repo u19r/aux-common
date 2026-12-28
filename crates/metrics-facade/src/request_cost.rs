@@ -7,6 +7,7 @@ use std::{
     time::Instant,
 };
 
+use compact_str::CompactString;
 use http::{
     HeaderMap, HeaderValue,
     header::{CONTENT_LENGTH, HeaderName},
@@ -274,6 +275,8 @@ impl CostResponseHeaders {
     }
 }
 
+type StorageKey = (CompactString, CompactString, RequestCostStorageDirection);
+
 #[derive(Default)]
 pub(super) struct RequestCostCollector {
     registration_id: Option<u64>,
@@ -301,7 +304,7 @@ pub(super) struct RequestCostCollector {
     response_bytes: Option<u64>,
     remote_request_bytes: u64,
     remote_response_bytes: u64,
-    storage_breakdown: BTreeMap<(String, String, RequestCostStorageDirection), (u64, u64)>,
+    storage_breakdown: BTreeMap<StorageKey, (u64, u64)>,
     last_update_at: Option<Instant>,
 }
 
@@ -354,8 +357,8 @@ impl RequestCostCollector {
             .iter()
             .map(|((ddb_op, item_kind, direction), (ops, bytes))| {
                 RequestCostStorageBreakdownEntry {
-                    ddb_op: ddb_op.clone(),
-                    item_kind: item_kind.clone(),
+                    ddb_op: ddb_op.as_str().to_owned(),
+                    item_kind: item_kind.as_str().to_owned(),
                     direction: *direction,
                     ops: *ops,
                     bytes: *bytes,
@@ -731,14 +734,14 @@ fn record_storage_bytes(collector: &mut RequestCostCollector, labels: &[MetricLa
     entry.1 = entry.1.saturating_add(value);
 }
 
-fn storage_labels(labels: &[MetricLabel]) -> Option<(String, String, RequestCostStorageDirection)> {
+fn storage_labels(labels: &[MetricLabel]) -> Option<StorageKey> {
     let mut ddb_op = None;
     let mut item_kind = None;
     let mut direction = None;
     for label in labels {
         match label.key() {
-            "ddb_op" => ddb_op = Some(label.value().to_string()),
-            "item_kind" => item_kind = Some(label.value().to_string()),
+            "ddb_op" => ddb_op = Some(label.value()),
+            "item_kind" => item_kind = Some(label.value()),
             "direction" => {
                 direction = match label.value() {
                     "read" => Some(RequestCostStorageDirection::Read),
@@ -749,7 +752,7 @@ fn storage_labels(labels: &[MetricLabel]) -> Option<(String, String, RequestCost
             _ => {}
         }
     }
-    Some((ddb_op?, item_kind?, direction?))
+    Some((ddb_op?.into(), item_kind?.into(), direction?))
 }
 
 fn insert_header_u64(headers: &mut HeaderMap, name: &str, value: u64) {

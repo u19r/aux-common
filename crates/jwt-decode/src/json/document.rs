@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::HashSet, fmt};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{
-    Deserializer,
+    Deserialize, Deserializer,
     de::{DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Map, Number, Value};
@@ -48,30 +48,20 @@ impl<'a> TryFrom<&'a str> for CompactToken<'a> {
 }
 
 impl CompactToken<'_> {
-    pub(crate) fn reject_duplicate_header_members(&self) -> Result<()> {
-        Self::reject_duplicate_members_in_encoded_part(self.header)
+    pub(crate) fn decoded_header(&self) -> Result<Vec<u8>> {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(self.header)
+            .map_err(|_| JwtDecodeError::new(JwtDecodeErrorKind::MalformedToken))?;
+        JsonDocument::reject_duplicate_members(&bytes).map_err(|_| {
+            JwtDecodeError::new(JwtDecodeErrorKind::ClaimsInvalid(
+                ClaimErrorKind::DuplicateJsonMember,
+            ))
+        })?;
+        Ok(bytes)
     }
 
     pub(crate) fn payload_value_rejecting_duplicates(&self) -> Result<Value> {
         Self::decoded_part_rejecting_duplicates(self.payload)
-    }
-
-    pub(crate) fn reject_duplicate_json_members(&self) -> Result<()> {
-        for encoded in [self.header, self.payload] {
-            Self::reject_duplicate_members_in_encoded_part(encoded)?;
-        }
-        Ok(())
-    }
-
-    fn reject_duplicate_members_in_encoded_part(encoded: &str) -> Result<()> {
-        let decoded = URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|_| JwtDecodeError::new(JwtDecodeErrorKind::MalformedToken))?;
-        JsonDocument::reject_duplicate_members(&decoded).map_err(|_| {
-            JwtDecodeError::new(JwtDecodeErrorKind::ClaimsInvalid(
-                ClaimErrorKind::DuplicateJsonMember,
-            ))
-        })
     }
 
     fn decoded_part_rejecting_duplicates(encoded: &str) -> Result<Value> {
@@ -106,6 +96,32 @@ impl JsonDocument {
             .map_err(|_| ())?;
         deserializer.end().map_err(|_| ())?;
         Ok(value)
+    }
+}
+
+// Serde's ordinary Cow implementation owns strings. JSON member names can
+// borrow unescaped input until the duplicate check finishes.
+struct MemberName<'a>(Cow<'a, str>);
+
+impl<'de> Deserialize<'de> for MemberName<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct NameVisitor;
+        impl<'de> Visitor<'de> for NameVisitor {
+            type Value = MemberName<'de>;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON member name")
+            }
+            fn visit_borrowed_str<E>(self, value: &'de str) -> std::result::Result<Self::Value, E> {
+                Ok(MemberName(Cow::Borrowed(value)))
+            }
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(MemberName(Cow::Owned(value.to_owned())))
+            }
+            fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E> {
+                Ok(MemberName(Cow::Owned(value)))
+            }
+        }
+        deserializer.deserialize_str(NameVisitor)
     }
 }
 
@@ -156,13 +172,15 @@ impl<'de> Visitor<'de> for DuplicateRejectingVisitor {
     where A: MapAccess<'de> {
         let mut inline_names: [Option<Cow<'de, str>>; 16] = std::array::from_fn(|_| None);
         let mut inline_len = 0;
-        let mut overflow_names: HashSet<Cow<'de, str>> = HashSet::new();
-        while let Some(name) = map.next_key::<Cow<'de, str>>()? {
+        let mut overflow_names: Option<HashSet<Cow<'de, str>>> = None;
+        while let Some(MemberName(name)) = map.next_key::<MemberName<'de>>()? {
             let inline_duplicate = inline_names[..inline_len]
                 .iter()
                 .flatten()
                 .any(|existing| existing == &name);
-            let overflow_duplicate = overflow_names.contains(name.as_ref());
+            let overflow_duplicate = overflow_names
+                .as_ref()
+                .is_some_and(|names| names.contains(name.as_ref()));
             if inline_duplicate || overflow_duplicate {
                 return Err(serde::de::Error::custom("duplicate JSON member"));
             }
@@ -170,7 +188,7 @@ impl<'de> Visitor<'de> for DuplicateRejectingVisitor {
                 inline_names[inline_len] = Some(name);
                 inline_len += 1;
             } else {
-                overflow_names.insert(name);
+                overflow_names.get_or_insert_with(HashSet::new).insert(name);
             }
             map.next_value_seed(DuplicateRejectingSeed)?;
         }
@@ -249,7 +267,7 @@ impl<'de> Visitor<'de> for DuplicateRejectingValueVisitor {
     fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
     where A: MapAccess<'de> {
         let mut value = Map::new();
-        while let Some(name) = map.next_key::<Cow<'de, str>>()? {
+        while let Some(MemberName(name)) = map.next_key::<MemberName<'de>>()? {
             if value.contains_key(name.as_ref()) {
                 return Err(serde::de::Error::custom("duplicate JSON member"));
             }

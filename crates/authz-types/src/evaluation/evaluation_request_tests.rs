@@ -1,4 +1,4 @@
-use crate::{ApiBatchEvaluationRequest, BatchEvaluationRequest, MAX_BATCH_EVALUATIONS};
+use crate::{BatchEvaluationRequest, MAX_BATCH_EVALUATIONS};
 
 #[test]
 fn evaluation_batch_deserialization_rejects_more_than_the_batch_limit() {
@@ -14,14 +14,8 @@ fn evaluation_batch_deserialization_rejects_more_than_the_batch_limit() {
 
     let payload = serde_json::json!({ "evaluations": evaluations });
     assert!(
-        serde_json::from_value::<BatchEvaluationRequest>(payload.clone())
+        serde_json::from_value::<BatchEvaluationRequest>(payload)
             .expect_err("evaluation batches must be bounded")
-            .to_string()
-            .contains("evaluations exceeds maximum")
-    );
-    assert!(
-        serde_json::from_value::<ApiBatchEvaluationRequest>(payload)
-            .expect_err("API evaluation batches must be bounded")
             .to_string()
             .contains("evaluations exceeds maximum")
     );

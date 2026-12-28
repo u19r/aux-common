@@ -243,7 +243,7 @@ fn given_work_becomes_due_at_the_claim_limit_when_driving_then_the_wake_is_immed
 }
 
 #[test]
-fn given_a_handler_exceeds_the_drive_deadline_when_driving_again_then_the_live_lease_sets_the_wake()
+fn given_a_handler_finishes_after_the_drive_deadline_when_its_lease_lives_then_its_outcome_is_written()
 {
     let nanos = Arc::new(AtomicU64::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -271,17 +271,17 @@ fn given_a_handler_exceeds_the_drive_deadline_when_driving_again_then_the_live_l
     let first = block_on(system.drive(request, Timestamp::ZERO, || {
         MonotonicDeadline::from_nanos(nanos.load(Ordering::SeqCst))
     }))
-    .expect("drive stops at its deadline");
-    assert_eq!(first.stop_reason, DriveStopReason::Deadline);
+    .expect("drive writes the ready outcome");
+    assert_eq!(first.counts.succeeded, 1);
     let second = block_on(
         system.drive(advancing_request(1), Timestamp::from_millis(10), || {
             MonotonicDeadline::from_nanos(nanos.load(Ordering::SeqCst))
         }),
     )
-    .expect("drive observes the live lease");
+    .expect("drive finds nothing left");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(second.counts.claimed, 0);
-    assert_eq!(second.next_wake, WakeHint::At(Timestamp::from_millis(1000)));
+    assert_eq!(second.next_wake, WakeHint::None);
     assert!(!second.has_immediately_visible_work);
 }
 

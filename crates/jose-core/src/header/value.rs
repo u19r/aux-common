@@ -49,6 +49,14 @@ impl TryFrom<&str> for JwsAlgorithm {
     type Error = JoseError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl std::str::FromStr for JwsAlgorithm {
+    type Err = JoseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "RS256" => Ok(Self::Rs256),
             "RS384" => Ok(Self::Rs384),

@@ -20,11 +20,14 @@ impl<S: JobStore> JobSystem<S> {
             .ledger
             .as_mut()
             .ok_or(JobSystemError::CatalogConflict)?;
-        if &ledger.manifest != manifest {
+        let is_newer = ledger.manifest.revision() > manifest.revision();
+        if !is_newer && &ledger.manifest != manifest {
             return Err(JobSystemError::CatalogConflict);
         }
         let digest = crate::codec::job_definition_digest(definition)?;
         let next = match ledger.seeds.get(&definition.job_id) {
+            // The hosts with the newer catalog own what they added or changed.
+            None | Some(SeedProgress::Uninitialized) if is_newer => return Ok(None),
             Some(SeedProgress::Uninitialized) => {
                 ledger
                     .seeds
@@ -34,6 +37,9 @@ impl<S: JobStore> JobSystem<S> {
             Some(SeedProgress::Pending(actual)) if *actual == digest => None,
             Some(SeedProgress::Completed(actual)) if *actual == digest => {
                 self.confirm_catalog_observation(&snapshot).await?;
+                return Ok(None);
+            }
+            Some(SeedProgress::Pending(_) | SeedProgress::Completed(_)) if is_newer => {
                 return Ok(None);
             }
             Some(SeedProgress::Pending(_) | SeedProgress::Completed(_)) => {

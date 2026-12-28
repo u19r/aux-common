@@ -106,7 +106,6 @@ fn enriched_at(
 
 fn runtime_with_org_read_role() -> EvaluationRuntime {
     let config = ConfigurationModel {
-        version: 1,
         resource_types: vec![authz_types::ResourceType {
             id: RESOURCE_TYPE.to_string(),
             name: "Document".to_string(),
@@ -155,8 +154,7 @@ fn runtime_with_org_read_role() -> EvaluationRuntime {
         description: None,
     };
     let validated = config.into_validated().expect("valid test config");
-    let bundle = authz_cedar::compile_policy_bundle(&validated, 1).expect("compiled bundle");
-    EvaluationRuntime::build(validated, &bundle).expect("runtime")
+    EvaluationRuntime::compile(validated, 1).expect("runtime")
 }
 
 #[test]
@@ -172,9 +170,9 @@ fn given_default_snapshot_policy_when_reading_limits_then_reports_five_minute_ag
 }
 
 #[test]
-fn given_group_and_malformed_scopes_when_building_parent_template_then_skips_unusable_scopes() {
-    // Given role assignments covering a supported group, a resource without an
-    // id, a resource without a type, and an unknown scope kind.
+fn given_scopes_without_a_parent_when_building_parent_template_then_they_add_no_membership() {
+    // Given role assignments that name a group as their scope, a resource
+    // without an id, a resource without a type, and an unknown scope kind.
     let assignments = vec![
         assignment("group_reader", Some("group"), Some("group_1")),
         assignment("resource_without_id", Some("resource:document"), None),
@@ -185,9 +183,9 @@ fn given_group_and_malformed_scopes_when_building_parent_template_then_skips_unu
     // When converting assignments to Cedar parent and scope data.
     let template = build_subject_parent_template(&assignments, &[], TENANT_ID);
 
-    // Then only the supported group relationship survives; role membership
-    // is never a parent fact, and malformed scope records fail closed.
-    assert_eq!(template.parents, vec![parent("group", "group_1")]);
+    // Then none of them makes the subject a member of anything: only the
+    // subject's relationships name its groups.
+    assert_eq!(template.parents, Vec::new());
 }
 
 #[test]
@@ -254,17 +252,7 @@ fn given_fresh_snapshots_and_wire_properties_when_using_wall_clock_wrapper_then_
         }))
     );
     assert_eq!(enriched.request.jwt_context, Some(trusted_jwt));
-    assert!(
-        !enriched
-            .subject_parents
-            .iter()
-            .any(|parent| parent.ref_type == "role")
-    );
-    assert!(
-        enriched
-            .subject_parents
-            .contains(&parent("tenant", TENANT_ID))
-    );
+    assert!(enriched.subject_parents.is_empty());
 }
 
 #[test]
@@ -376,7 +364,7 @@ fn given_mismatched_trusted_subject_when_enriching_then_rejects_before_snapshot_
 }
 
 #[test]
-fn given_trusted_jwt_with_mixed_scopes_when_enriching_then_adds_only_applicable_scope_parents() {
+fn given_trusted_jwt_with_mixed_scopes_when_enriching_then_no_claim_adds_membership() {
     // Given trusted roles for the current organization/resource plus off-scope
     // organization, resource, and group roles.
     let subject = Subject::user(SUBJECT_ID);
@@ -435,23 +423,91 @@ fn given_trusted_jwt_with_mixed_scopes_when_enriching_then_adds_only_applicable_
         &resource_access,
         timestamp(1_000),
     )
-    .expect("trusted role scopes should be filtered");
+    .expect("fresh snapshots");
 
-    // Then only the global and matching organization scopes become parents;
-    // role membership comes from the evaluator's covering-role set instead.
-    assert!(
-        !enriched
-            .subject_parents
-            .iter()
-            .any(|parent| parent.ref_type == "role")
+    // Then even matching token scopes confer no membership.
+    assert!(enriched.subject_parents.is_empty());
+    assert_eq!(enriched.request.subject.properties, Some(json!({})));
+}
+
+#[test]
+fn given_a_person_in_many_organizations_when_enriching_then_only_the_resources_organization_remains()
+ {
+    // Given a person in more organizations than a policy input may list, and
+    // a snapshot attribute that claims one more.
+    let mut subject_access = subject_snapshot(
+        Subject::user(SUBJECT_ID).with_properties(json!({"org_ids": ["org_claimed"]})),
+        1_000,
     );
-    assert!(!enriched.subject_parents.contains(&parent("org", "org_2")));
-    assert!(enriched.subject_parents.contains(&parent("org", "org_1")));
-    assert!(
-        enriched
-            .subject_parents
-            .contains(&parent("tenant", TENANT_ID))
+    subject_access.subject_parents = (0..1_100)
+        .map(|index| parent("org", &format!("org_{index}")))
+        .collect();
+    for (properties, resource_parents, expected) in [
+        (
+            json!({"org_id": "org_7"}),
+            Vec::new(),
+            json!({"org_ids": ["org_7"]}),
+        ),
+        (
+            json!({}),
+            vec![parent("ORG", "org_7")],
+            json!({"org_ids": ["org_7"]}),
+        ),
+        (json!({"org_id": "org_elsewhere"}), Vec::new(), json!({})),
+        (json!({"org_id": "org_claimed"}), Vec::new(), json!({})),
+        (json!({}), Vec::new(), json!({})),
+    ] {
+        // When a request for one resource is enriched.
+        let enriched = enriched_at(
+            request(),
+            &TrustedAuthorizationContext::default(),
+            &subject_access,
+            &resource_snapshot(properties.clone(), resource_parents, 1_000),
+            timestamp(1_000),
+        )
+        .expect("fresh snapshots");
+
+        // Then the subject carries the organization of the resource, and only
+        // when it belongs to it.
+        assert_eq!(
+            enriched.request.subject.properties,
+            Some(expected),
+            "{properties}"
+        );
+    }
+}
+
+#[test]
+fn given_a_resource_org_when_only_a_token_claim_matches_then_the_user_has_no_org()
+ {
+    // Given a complete token role in org_1 and a resource that names org_1
+    // only through its relationships.
+    let subject = Subject::user(SUBJECT_ID);
+    let jwt = JwtContext::complete(
+        Vec::new(),
+        Vec::new(),
+        vec![RoleAssignment {
+            role_id: "reader".to_string(),
+            scope: RoleScope::Org {
+                org_id: "org_1".to_string(),
+            },
+        }],
     );
+
+    // When the request is enriched.
+    let enriched = enriched_at(
+        request(),
+        &TrustedAuthorizationContext::from_validated_parts(&subject, Some(jwt), None, None),
+        &subject_snapshot(subject.clone(), 1_000),
+        &resource_snapshot(json!({}), vec![parent("org", "org_1")], 1_000),
+        timestamp(1_000),
+    )
+    .expect("fresh snapshots");
+
+    // Then the relationship establishes only the resource's organization.
+    assert_eq!(enriched.request.resource.properties, Some(json!({"org_id": "org_1"})));
+    assert_eq!(enriched.request.subject.properties, Some(json!({})));
+    assert!(enriched.subject_parents.is_empty());
 }
 
 #[test]

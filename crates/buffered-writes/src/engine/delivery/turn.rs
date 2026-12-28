@@ -40,7 +40,7 @@ impl<'a, T: Send + Sync + 'static> DeliveryTurn<'a, T> {
 
     pub(in crate::engine) async fn deliver(
         &mut self,
-        mut leased: LeasedSealedBatch,
+        leased: &mut LeasedSealedBatch,
         force_all_ages: bool,
     ) -> bool {
         let age = leased
@@ -52,10 +52,10 @@ impl<'a, T: Send + Sync + 'static> DeliveryTurn<'a, T> {
             self.engine.transition_mode(DeliveryMode::Synchronous);
         }
         if !self.engine.acquire_sink_permission(self.deadline).await {
-            return self.settle_unavailable_sink(&leased, force_all_ages).await;
+            return self.settle_unavailable_sink(leased, force_all_ages).await;
         }
         for index in 0..self.engine.cfg.delivery_policy.max_attempts_per_turn {
-            match self.attempt_delivery(&mut leased, index).await {
+            match self.attempt_delivery(leased, index).await {
                 AttemptNextStep::Settled => return true,
                 AttemptNextStep::Unconfirmed => return false,
                 AttemptNextStep::RetrySameBatch => {
@@ -66,7 +66,7 @@ impl<'a, T: Send + Sync + 'static> DeliveryTurn<'a, T> {
                 AttemptNextStep::StopTurn => break,
             }
         }
-        self.release_for_retry(&leased).await;
+        self.release_for_retry(leased).await;
         false
     }
 

@@ -61,8 +61,6 @@ pub(crate) struct FairDispatchDriver {
     batch: Option<Batch>,
     projection: StateProjection,
     last_command: Command,
-    last_outcome: FairOutcome,
-    last_class: ResultClass,
 }
 
 impl State<FairDispatchDriver> for StateProjection {
@@ -100,8 +98,6 @@ impl FairDispatchDriver {
             batch: None,
             projection: initial_projection(),
             last_command: initial_command(),
-            last_outcome: FairOutcome::Initialised,
-            last_class: ResultClass::AppliedClass,
         };
         driver.configure(
             JobId::JobA,
@@ -153,8 +149,22 @@ impl FairDispatchDriver {
         })?;
         let job = command_job(&command);
         let candidate = owner.candidate_snapshot(durable_id(job));
-        let transition =
+        let mut transition =
             transition_from_actual(&owner, command.clone(), outcome, class, candidate)?;
+        // Command receipts describe the capacity observed before dispatch.
+        // The separate durable-state projection below still checks the
+        // resulting permit, rate and in-flight changes after dispatch.
+        if let Some(scope) = self.projection.scopes.get(&transition.scope) {
+            transition.permits = scope.permits;
+            transition.rate = scope.rate;
+            transition.in_flight = scope.in_flight;
+            if let Some(primary) = self.projection.scopes.get(&scope.primary) {
+                transition.primary_permits = primary.permits;
+                transition.primary_rate = primary.rate;
+                transition.primary_in_flight = primary.in_flight;
+            }
+        }
+        transition.scratch_capacity = self.projection.meta.scratch_capacity;
         let result = match class {
             ResultClass::RejectedClass => CommandResult::FairRejected(transition.clone()),
             ResultClass::AppliedClass | ResultClass::ConflictClass | ResultClass::UnknownClass => {
@@ -183,8 +193,6 @@ impl FairDispatchDriver {
             }
         };
         self.last_command = command;
-        self.last_outcome = outcome;
-        self.last_class = class;
         self.projection = project_actual(
             &self.system,
             &owner,
@@ -192,6 +200,22 @@ impl FairDispatchDriver {
             transition,
             result,
             previous_selected_cost,
+        )?;
+        Ok(())
+    }
+
+    fn observe_state(&mut self) -> Result<()> {
+        let owner = block_on(FairDispatchOwner::load(&self.system))?
+            .ok_or_else(|| std::io::Error::other("fair owner is absent during observation"))?;
+        // Observation rereads durable state without manufacturing another
+        // command receipt from the command's already-updated capacity.
+        self.projection = project_actual(
+            &self.system,
+            &owner,
+            self.last_command.clone(),
+            self.projection.transition.clone(),
+            self.projection.result.clone(),
+            self.projection.meta.selected_cost,
         )?;
         Ok(())
     }
@@ -207,10 +231,7 @@ impl FairDispatchDriver {
             "fixedBatchRejectionTrace" => self.rejected_batch_step()?,
             "fixedLiveAuthorityCandidateTrace" => self.live_authority_step()?,
             "fixedRetryDueTrace" => self.retry_due_step()?,
-            "mbtObserve" => {
-                let command = self.last_command.clone();
-                self.refresh(command, self.last_outcome, self.last_class)?;
-            }
+            "mbtObserve" => self.observe_state()?,
             "FairSeed" | "FairBatchCandidate" | "FairSelect" | "FairRelease" | "FairTick"
             | "FairBlock" | "FairHolEscape" | "FairRefill" | "FairLowVolume" | "FairBatchStart"
             | "FairBatchItem" | "FairScratch" | "FairService" | "FairResetWindow" => {
@@ -758,7 +779,7 @@ impl FairDispatchDriver {
         )
     }
 
-    fn actual_candidate(&self, job: JobId) -> Result<CandidateInput> {
+    pub(super) fn actual_candidate(&self, job: JobId) -> Result<CandidateInput> {
         let value = self
             .projection
             .jobs
@@ -1069,7 +1090,7 @@ impl FairDispatchDriver {
         Ok(command)
     }
 
-    fn apply_model_command(&mut self, command: Command) -> Result<()> {
+    pub(super) fn apply_model_command(&mut self, command: Command) -> Result<()> {
         match command {
             Command::FairSeed { job, priority } => self.fair_seed(job, priority),
             Command::FairBatchCandidate(input) => self.fair_batch_candidate(input),
@@ -1789,6 +1810,14 @@ impl FairDispatchDriver {
     }
 
     fn submit_batch_item(&mut self, job: JobId, result: BatchResult) -> Result<()> {
+        let batch = self
+            .batch
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("missing active batch"))?;
+        // Rejected batch input must not consume an ordinary live claim.
+        if !self.projection.meta.batch_members.contains(&job) {
+            return Err(std::io::Error::other("job is not in the active batch").into());
+        }
         let active = self
             .claims
             .remove(&job)
@@ -1803,15 +1832,13 @@ impl FairDispatchDriver {
             BatchResult::ItemRetry | BatchResult::ItemMissing | BatchResult::ItemDuplicate => {
                 JobOutcome::Retry {
                     class: RetryClass::Transient,
-                    not_before: Some(Timestamp::ZERO),
+                    // The model's scheduled-future outcome must stay future
+                    // even when full jitter rounds down to zero milliseconds.
+                    not_before: Some(Timestamp::from_millis(1)),
                     code: crate::policy::OutcomeCode::try_new("batch_retry")?,
                 }
             }
         };
-        let batch = self
-            .batch
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("missing active batch"))?;
         let durable = DurableBatchResult {
             attempt_id: active.claim.attempt_id(),
             outcome,
@@ -1838,10 +1865,7 @@ impl Driver for FairDispatchDriver {
     fn step(&mut self, step: &Step) -> Result {
         match step.action_taken.as_str() {
             "mbtInit" => *self = Self::try_default()?,
-            "mbtObserve" => {
-                let command = self.last_command.clone();
-                self.refresh(command, self.last_outcome, self.last_class)?;
-            }
+            "mbtObserve" => self.observe_state()?,
             "mbtNondetStep" | "mbtStep" => self.apply_generated_step(step)?,
             "fixedBulkSeed" | "fixedBulkSeedTrace" => {
                 self.apply_trace_action("fixedBulkSeedTrace")?
@@ -2184,7 +2208,9 @@ fn model_job_outcome(result: BatchResult) -> Result<JobOutcome> {
         BatchResult::ItemRetry | BatchResult::ItemMissing | BatchResult::ItemDuplicate => {
             JobOutcome::Retry {
                 class: RetryClass::Transient,
-                not_before: Some(Timestamp::ZERO),
+                // The model's scheduled-future outcome must stay future even
+                // when full jitter rounds down to zero milliseconds.
+                not_before: Some(Timestamp::from_millis(1)),
                 code: crate::policy::OutcomeCode::try_new("fair_retry")?,
             }
         }
@@ -2328,20 +2354,22 @@ fn transition_from_actual(
     candidate: Option<FairCandidateSnapshot>,
 ) -> Result<LastTransition> {
     let job = command_job(&command);
+    let (default_scope, default_priority, default_auth, default_cost, _) =
+        default_candidate_for(job);
     let candidate = candidate.or_else(|| owner.candidate_snapshot(durable_id(job)));
     let scope = candidate
         .as_ref()
         .map(|value| model_scope(&value.scope))
         .transpose()?
-        .unwrap_or(Scope::ScopeA);
+        .unwrap_or(default_scope);
     let priority = candidate
         .as_ref()
         .map(|value| model_priority(value.priority));
-    let priority = priority.unwrap_or(Priority::Critical);
+    let priority = priority.unwrap_or(default_priority);
     let metadata = owner.metadata(durable_id(job));
     let auth_config = metadata
         .map(|value| model_auth(value.auth_config))
-        .unwrap_or(AuthConfigId::AuthConfigA);
+        .unwrap_or(default_auth);
     let handler_kind = metadata
         .map(|value| model_handler_kind(&value.handler_kind))
         .unwrap_or(HandlerKind::HandlerA);
@@ -2380,9 +2408,9 @@ fn transition_from_actual(
         job,
         scope,
         priority,
-        registered_cost: candidate
-            .as_ref()
-            .map_or(2, |value| i64::from(value.cost_units.get())),
+        registered_cost: candidate.as_ref().map_or(i64::from(default_cost), |value| {
+            i64::from(value.cost_units.get())
+        }),
         reason: candidate
             .as_ref()
             .and_then(|value| value.block)

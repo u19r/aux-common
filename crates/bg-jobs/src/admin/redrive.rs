@@ -1,6 +1,11 @@
+use std::time::Duration;
+
 use bytes::Bytes;
 
-use super::repository::load_job_operation;
+use super::{
+    constants::{FIRST_RESTART_PAUSE, MAX_RESTART_PAUSE},
+    repository::{JobOperation, load_job_operation},
+};
 use crate::{
     codec::encode_job_record,
     engine::JobSystem,
@@ -10,6 +15,7 @@ use crate::{
     keys,
     model::{JobRecordV1, JobState},
     store::{Check, EffectReceiptGroup, JobStore, Mutation},
+    time::Timestamp,
     transition::{checked_transaction, fresh_operation, next_revision, wake_mutation},
 };
 
@@ -21,6 +27,54 @@ pub(crate) async fn redrive_job<S: JobStore>(
     request: RedriveRequest,
 ) -> JobResult<RedriveResult, S::Error> {
     let authority = load_job_operation(system, job_id).await?;
+    redrive_loaded(system, authority, request).await
+}
+
+/// Gives a dead configured controller one new execution. The write names the
+/// dead execution, so hosts that act together, or one that starts again and
+/// again, create only one for it. Each death since the last success makes the
+/// pause before the new execution longer. Returns its time when this call
+/// created it.
+pub(crate) async fn restart_dead_controller<S: JobStore>(
+    system: &JobSystem<S>,
+    job_id: JobId,
+    now: Timestamp,
+) -> JobResult<Option<Timestamp>, S::Error> {
+    let mut authority = load_job_operation(system, job_id).await?;
+    if authority.record.state != JobState::DeadLettered {
+        return Ok(None);
+    }
+    let (_, operation, _) = authority.active_operation()?;
+    let scheduled_at = now.checked_add(restart_pause(authority.record.restarts))?;
+    authority.record.restarts = authority.record.restarts.saturating_add(1);
+    let request = RedriveRequest::new(
+        authority.record.revision,
+        operation,
+        RedriveExecution::NewExecutionId,
+        scheduled_at,
+    );
+    match redrive_loaded(system, authority, request).await {
+        Ok(_) => Ok(Some(scheduled_at)),
+        Err(JobSystemError::LeaseConflict | JobSystemError::LeaseLost) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// No pause after the first death, then the first pause, doubled each time.
+fn restart_pause(restarts: u32) -> Duration {
+    let Some(doublings) = restarts.checked_sub(1) else {
+        return Duration::ZERO;
+    };
+    FIRST_RESTART_PAUSE
+        .saturating_mul(2_u32.saturating_pow(doublings))
+        .min(MAX_RESTART_PAUSE)
+}
+
+async fn redrive_loaded<S: JobStore>(
+    system: &JobSystem<S>,
+    authority: JobOperation,
+    request: RedriveRequest,
+) -> JobResult<RedriveResult, S::Error> {
     match &authority.record.state {
         JobState::DeadLettered if authority.record.revision == request.expected_revision => {}
         JobState::Scheduled | JobState::Leased(_) | JobState::Cancelled | JobState::Suspended => {
@@ -72,12 +126,12 @@ pub(super) fn prepare_redrive<S: JobStore>(
     record.attempts = None;
     record.checkpoint = None;
     record.scheduled_at = request.scheduled_at;
+    // The new execution has a whole age window of its own.
+    record.retention_deadline = request
+        .scheduled_at
+        .checked_add(record.policy.retry_policy.maximum_age())?;
     if had_expiry {
-        record.expires_at = Some(
-            request
-                .scheduled_at
-                .checked_add(record.policy.retry_policy.maximum_age())?,
-        );
+        record.expires_at = Some(record.retention_deadline);
     }
     record.state = JobState::Scheduled;
     record.revision = revision;

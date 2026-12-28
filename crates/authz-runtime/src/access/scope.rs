@@ -7,7 +7,6 @@ pub trait RoleAssignmentScopeView {
 pub enum ScopeKind<'a> {
     Tenant,
     Org,
-    Group,
     Resource { resource_type: Option<&'a str> },
     Other,
 }
@@ -19,9 +18,6 @@ pub fn classify_scope(scope_type: &str) -> ScopeKind<'_> {
     }
     if scope.eq_ignore_ascii_case("org") {
         return ScopeKind::Org;
-    }
-    if scope.eq_ignore_ascii_case("group") {
-        return ScopeKind::Group;
     }
     if scope.eq_ignore_ascii_case("resource") {
         return ScopeKind::Resource {
@@ -63,8 +59,7 @@ pub fn role_assignment_covers_resource(
                     && assignment.scope_id() == Some(resource_id)
             }
             ScopeKind::Org => resource_org.is_some_and(|org| assignment.scope_id() == Some(org)),
-            ScopeKind::Group
-            | ScopeKind::Resource {
+            ScopeKind::Resource {
                 resource_type: None,
             }
             | ScopeKind::Other => false,

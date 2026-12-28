@@ -122,6 +122,7 @@ impl ValidatedEnqueue<'_> {
             retention_deadline,
             deduplication: job.deduplication.clone(),
             revision: 0,
+            restarts: 0,
         })
     }
 }

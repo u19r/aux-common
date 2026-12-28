@@ -1,11 +1,5 @@
 /// Maximum length for identifier-like customer supplied values.
 pub const MAX_IDENTIFIER_LEN: usize = 58;
-/// Maximum integer that can safely cross a JavaScript/JSON number boundary.
-pub const MAX_PUBLIC_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-/// Default non-renewable reservation lease for a role-action limit.
-pub const DEFAULT_RESERVATION_TTL_SECONDS: u32 = 120;
-/// Maximum non-renewable reservation lease for a role-action limit.
-pub const MAX_RESERVATION_TTL_SECONDS: u32 = 900;
 /// Maximum length for human readable description fields.
 pub const MAX_DESCRIPTION_LEN: usize = 250;
 /// Maximum length for permission identifiers (`resource_type:name`).
@@ -50,3 +44,10 @@ pub const CONTEXT_SUBJECT_PARENTS_KEY: &str = "subject_parents";
 pub const CONTEXT_RESOURCE_PARENTS_KEY: &str = "resource_parents";
 /// Reserved context key for Authz internal enforcement metadata.
 pub const CONTEXT_INTERNAL_KEY: &str = "_authz";
+
+/// Published description of the scope string.
+#[cfg(feature = "openapi")]
+pub(crate) const SCOPE_DESCRIPTION: &str =
+    "Where the entry applies: `tenant` (every resource), `org` (resources of the subject's \
+     organizations), `public` (resources registered as public), or `resource` or \
+     `resource:<type>` (the resource that the role is granted on).";

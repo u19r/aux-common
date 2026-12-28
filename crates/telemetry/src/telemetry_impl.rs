@@ -5,17 +5,14 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use axum_prometheus::{
-    PrometheusMetricLayer, PrometheusMetricLayerBuilder,
-    metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle},
-};
+use axum_prometheus::metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use subtle::ConstantTimeEq;
 use tracing::warn;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt as _, util::SubscriberInitExt};
 
 use crate::{
     MetricsConfig, TracingConfig,
-    constants::{METRICS_UPKEEP_INTERVAL, REQUEST_STORAGE_DURATION_BUCKETS_SECONDS},
+    constants::{DURATION_BUCKETS_MS, METRICS_UPKEEP_INTERVAL},
     wide_log::{WideLogInitError, WideLogLayer},
 };
 
@@ -95,8 +92,18 @@ fn init_tracing_with_layer(
 }
 
 pub struct MetricsComponents {
-    pub layer: PrometheusMetricLayer<'static>,
+    metrics_path: Arc<str>,
     pub state: Arc<MetricsState>,
+}
+
+impl MetricsComponents {
+    pub fn instrument<S>(&self, router: axum::Router<S>) -> axum::Router<S>
+    where S: Clone + Send + Sync + 'static {
+        router.layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&self.metrics_path),
+            crate::http_metrics::measure_request,
+        ))
+    }
 }
 
 pub struct MetricsState {
@@ -130,35 +137,16 @@ pub fn setup_metrics(cfg: &MetricsConfig) -> Result<Option<MetricsComponents>, T
         .filter(|t| !t.is_empty())
         .ok_or(TelemetryError::MetricsTokenMissing)?;
 
-    let metrics_path: &'static str = Box::leak(cfg.metrics_path.clone().into_boxed_str());
-    let ignore_patterns: &'static [&'static str] = Box::leak(Box::new([metrics_path]));
-    let builder = PrometheusMetricLayerBuilder::new().with_ignore_patterns(ignore_patterns);
-
     let handle = install_metrics_recorder()?;
-    let (layer, handle) = builder.with_metrics_from_fn(|| handle).build_pair();
-
     Ok(Some(MetricsComponents {
-        layer,
+        metrics_path: Arc::from(cfg.metrics_path.as_str()),
         state: Arc::new(MetricsState::new(handle, token)),
     }))
 }
 
 fn install_metrics_recorder() -> Result<PrometheusHandle, TelemetryError> {
     let handle = PrometheusBuilder::new()
-        .set_buckets_for_metric(
-            Matcher::Full(axum_prometheus::utils::requests_duration_name().to_owned()),
-            axum_prometheus::utils::SECONDS_DURATION_BUCKETS,
-        )
-        .and_then(|builder| {
-            builder.set_buckets_for_metric(
-                Matcher::Full(
-                    metrics_facade::HistogramMetric::HttpStorageOperationDurationSeconds
-                        .name()
-                        .to_owned(),
-                ),
-                REQUEST_STORAGE_DURATION_BUCKETS_SECONDS,
-            )
-        })
+        .set_buckets_for_metric(Matcher::Suffix("_ms".to_owned()), DURATION_BUCKETS_MS)
         .map_err(|_| TelemetryError::MetricsRecorder)?
         .install_recorder()
         .map_err(|_| TelemetryError::MetricsRecorder)?;

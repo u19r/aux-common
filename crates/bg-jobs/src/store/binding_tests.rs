@@ -36,7 +36,7 @@ fn binding(input: StoreTransactionInput) -> [u8; 32] {
 }
 
 #[test]
-fn given_all_entry_tags_when_binding_then_the_independent_version_three_vector_matches() {
+fn given_all_entry_tags_when_binding_then_the_independent_version_one_vector_matches() {
     // Vector computed independently from the documented byte grammar with
     // Python hashlib.sha256, rather than another Rust encoder.
     let actual: String = binding(input())
@@ -45,7 +45,7 @@ fn given_all_entry_tags_when_binding_then_the_independent_version_three_vector_m
         .collect();
     assert_eq!(
         actual,
-        "8c37a55c89d14effd0aa9f43f0c1b10a974a0c365248c51aeb29a414c78289ab"
+        "99acd5bab8332e7ff6b34737a0feb2864247702c92443e519ee613e2501b8b05"
     );
 }
 
@@ -69,7 +69,7 @@ fn given_effect_receipt_clear_when_binding_then_the_independent_vector_matches()
         .collect();
     assert_eq!(
         actual,
-        "2900dd6ddb2e0a9bf4986df155d01255c13989b0c8d404191378e587be326073"
+        "ec7e0553e44f58dc32494bd9e0e099bc77a2adb9a4e925e8800e5b0560ea62b8"
     );
 }
 

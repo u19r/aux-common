@@ -9,13 +9,21 @@ use crate::{DpopError, constants::MAX_URI_BYTES};
 #[derive(Clone, PartialEq, Eq)]
 pub struct DpopTargetUri {
     encoded: String,
-    authority: String,
+    authority_end: usize,
 }
 
 impl TryFrom<&str> for DpopTargetUri {
     type Error = DpopError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl std::str::FromStr for DpopTargetUri {
+    type Err = DpopError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         if value.len() > MAX_URI_BYTES
             || !value.is_ascii()
             || value
@@ -34,11 +42,22 @@ impl TryFrom<&str> for DpopTargetUri {
         {
             return Err(DpopError::InvalidTarget);
         }
-        let authority = normalize_authority(uri.authority().ok_or(DpopError::InvalidTarget)?)?;
-        let path = normalize_path(uri.path())?;
+        let mut encoded = String::with_capacity(without_fragment.len() + 1);
+        encoded.push_str("https://");
+        append_authority(
+            &mut encoded,
+            uri.authority().ok_or(DpopError::InvalidTarget)?,
+        )?;
+        let authority_end = encoded.len();
+        let path = uri.path();
+        if path.contains('%') || path.split('/').any(|part| matches!(part, "." | "..")) {
+            encoded.push_str(&normalize_path(path)?);
+        } else {
+            encoded.push_str(path);
+        }
         Ok(Self {
-            encoded: format!("https://{authority}{path}"),
-            authority,
+            encoded,
+            authority_end,
         })
     }
 }
@@ -57,7 +76,9 @@ impl DpopTargetUri {
     }
 
     pub fn authority(&self) -> &str {
-        &self.authority
+        self.encoded
+            .get("https://".len()..self.authority_end)
+            .expect("validated ASCII HTTPS authority")
     }
 
     /// Resolve a listener request beneath its explicit public base.
@@ -96,7 +117,7 @@ impl DpopTargetUri {
             .as_str()
             .strip_prefix(self.base_prefix())
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-        if target.authority != self.authority || !is_beneath {
+        if target.authority() != self.authority() || !is_beneath {
             return Err(DpopError::InvalidTarget);
         }
         Ok(target)
@@ -140,7 +161,14 @@ fn normalize_path(path: &str) -> Result<String, DpopError> {
 }
 
 fn reject_dot_segments(path: &str) -> Result<(), DpopError> {
-    if normalize_percent(path)?
+    let decoded;
+    let path = if path.contains('%') {
+        decoded = normalize_percent(path)?;
+        &decoded
+    } else {
+        path
+    };
+    if path
         .split('/')
         .any(|segment| segment == "." || segment == "..")
     {
@@ -186,11 +214,15 @@ fn parse_hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn normalize_authority(authority: &http::uri::Authority) -> Result<String, DpopError> {
+fn append_authority(
+    encoded: &mut String,
+    authority: &http::uri::Authority,
+) -> Result<(), DpopError> {
+    use std::fmt::Write;
     if authority.as_str().contains('@') || authority.host().is_empty() {
         return Err(DpopError::InvalidTarget);
     }
-    let host = authority.host().to_ascii_lowercase();
+    let host = authority.host();
     if host.starts_with('[') {
         let address = host
             .strip_prefix('[')
@@ -210,10 +242,12 @@ fn normalize_authority(authority: &http::uri::Authority) -> Result<String, DpopE
         .strip_prefix(authority.host())
         .ok_or(DpopError::InvalidTarget)?;
     let port = parse_port(suffix)?;
-    Ok(match port {
-        None | Some(443) => host,
-        Some(port) => format!("{host}:{port}"),
-    })
+    encoded.push_str(host);
+    encoded.make_ascii_lowercase();
+    if let Some(port) = port.filter(|port| *port != 443) {
+        write!(encoded, ":{port}").map_err(|_| DpopError::InvalidTarget)?;
+    }
+    Ok(())
 }
 
 fn parse_port(suffix: &str) -> Result<Option<u16>, DpopError> {

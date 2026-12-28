@@ -20,14 +20,18 @@ use crate::{
 
 #[derive(Clone)]
 pub(super) struct CacheCore<K, V> {
-    inner: Arc<Mutex<CacheInner<K, V>>>,
+    state: Arc<CacheState<K, V>>,
+}
+
+struct CacheState<K, V> {
+    inner: Mutex<CacheInner<K, V>>,
     capacity: usize,
     disabled: bool,
     expiration: CacheExpiration,
-    hits: Arc<AtomicU64>,
-    misses: Arc<AtomicU64>,
-    refreshes: Arc<AtomicU64>,
-    refresh_errors: Arc<AtomicU64>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    refreshes: AtomicU64,
+    refresh_errors: AtomicU64,
 }
 
 impl<K, V> CacheCore<K, V>
@@ -54,23 +58,25 @@ where
         invalidation: Option<InvalidationFn<K>>,
     ) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(CacheInner::new(capacity, invalidation))),
-            capacity,
-            disabled: matches!(expiration, CacheExpiration::Ttl(ttl) if ttl.is_zero()),
-            expiration,
-            hits: Arc::new(AtomicU64::new(0)),
-            misses: Arc::new(AtomicU64::new(0)),
-            refreshes: Arc::new(AtomicU64::new(0)),
-            refresh_errors: Arc::new(AtomicU64::new(0)),
+            state: Arc::new(CacheState {
+                inner: Mutex::new(CacheInner::new(invalidation)),
+                capacity,
+                disabled: matches!(expiration, CacheExpiration::Ttl(ttl) if ttl.is_zero()),
+                expiration,
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+                refreshes: AtomicU64::new(0),
+                refresh_errors: AtomicU64::new(0),
+            }),
         }
     }
 
     pub(super) fn ttl(&self) -> Duration {
-        self.expiration.ttl()
+        self.state.expiration.ttl()
     }
 
     pub(super) fn is_disabled(&self) -> bool {
-        self.disabled
+        self.state.disabled
     }
 
     pub(super) fn insert(&self, key: K, value: V) {
@@ -78,7 +84,7 @@ where
     }
 
     pub(super) fn insert_ref(&self, key: K, value: V) -> Option<CacheEntry<V>> {
-        self.insert_with_expiration(key, value, self.expiration)
+        self.insert_with_expiration(key, value, self.state.expiration)
     }
 
     pub(super) fn insert_with_ttl(&self, key: K, value: V, ttl: Duration) {
@@ -93,13 +99,13 @@ where
     ) -> Option<CacheEntry<V>> {
         let mut inner = self.lock_inner();
         inner.invalidate_key(&key);
-        if self.disabled || matches!(expiration, CacheExpiration::Ttl(ttl) if ttl.is_zero()) {
+        if self.state.disabled || matches!(expiration, CacheExpiration::Ttl(ttl) if ttl.is_zero()) {
             if let Some(entry) = inner.remove(&key) {
                 entry.cancel_refresh();
             }
             return None;
         }
-        inner.evict_if_needed(&key, self.capacity);
+        inner.evict_if_needed(&key, self.state.capacity);
         let entry = CacheEntry::new(value, expiration);
         if let Some(entry) = inner.insert(key, entry.clone()) {
             entry.cancel_refresh();
@@ -156,7 +162,7 @@ where
             return LoadPublication::Cancelled;
         }
         let expiration = match intent {
-            LoadIntent::Cold => self.expiration,
+            LoadIntent::Cold => self.state.expiration,
             LoadIntent::Refresh(expected) => {
                 let Some(current) = inner.entries.get(key) else {
                     return LoadPublication::Cancelled;
@@ -175,7 +181,7 @@ where
         };
         match value {
             Some(value) => {
-                inner.evict_if_needed(key, self.capacity);
+                inner.evict_if_needed(key, self.state.capacity);
                 inner.insert(key.clone(), CacheEntry::new(value, expiration));
             }
             None => {
@@ -197,7 +203,7 @@ where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        if self.disabled {
+        if self.state.disabled {
             self.record_miss();
             return EntryState::Missing;
         }
@@ -214,12 +220,12 @@ where
             return EntryState::Expired;
         }
 
-        self.hits.fetch_add(1, Ordering::Relaxed);
+        self.state.hits.fetch_add(1, Ordering::Relaxed);
         EntryState::Fresh(entry)
     }
 
     pub(super) fn inspect_entry_with_stale(&self, key: &K, stale_ttl: Duration) -> EntryState<V> {
-        if self.disabled {
+        if self.state.disabled {
             self.record_miss();
             return EntryState::Missing;
         }
@@ -232,12 +238,12 @@ where
         let entry = entry_ref.clone();
         let now = Instant::now();
         if !entry.is_expired_at(now) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
+            self.state.hits.fetch_add(1, Ordering::Relaxed);
             return EntryState::Fresh(entry);
         }
 
         if entry.is_stale_at(now, stale_ttl) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
+            self.state.hits.fetch_add(1, Ordering::Relaxed);
             return EntryState::Stale(entry);
         }
 
@@ -250,29 +256,32 @@ where
         CacheStats {
             active_loads: 0,
             load_subscribers: 0,
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            refreshes: self.refreshes.load(Ordering::Relaxed),
-            refresh_errors: self.refresh_errors.load(Ordering::Relaxed),
+            hits: self.state.hits.load(Ordering::Relaxed),
+            misses: self.state.misses.load(Ordering::Relaxed),
+            refreshes: self.state.refreshes.load(Ordering::Relaxed),
+            refresh_errors: self.state.refresh_errors.load(Ordering::Relaxed),
         }
     }
 
     pub(super) fn record_refresh(&self) {
-        self.refreshes.fetch_add(1, Ordering::Relaxed);
+        self.state.refreshes.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn refresh_errors(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.refresh_errors)
+    pub(super) fn record_refresh_error(&self) {
+        self.state.refresh_errors.fetch_add(1, Ordering::Relaxed);
     }
 
     fn record_miss(&self) {
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.state.misses.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 impl<K, V> CacheCore<K, V> {
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, CacheInner<K, V>> {
-        self.inner.lock().unwrap_or_else(|error| error.into_inner())
+        self.state
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 }
 
@@ -299,10 +308,12 @@ struct CacheInner<K, V> {
 impl<K, V> CacheInner<K, V>
 where K: Eq + Hash + Clone
 {
-    fn new(capacity: usize, invalidation: Option<InvalidationFn<K>>) -> Self {
+    fn new(invalidation: Option<InvalidationFn<K>>) -> Self {
         Self {
             invalidation,
-            entries: LinkedHashMap::with_capacity_and_hasher(capacity, RandomState::new()),
+            // Capacity is an eviction limit. Sparse and disabled caches should
+            // only acquire buckets as entries arrive.
+            entries: LinkedHashMap::with_hasher(RandomState::new()),
             expirations: BTreeMap::new(),
             loads: HashMap::new(),
         }
@@ -398,3 +409,7 @@ pub struct CacheStats {
     pub refreshes: u64,
     pub refresh_errors: u64,
 }
+
+#[cfg(test)]
+#[path = "core_tests.rs"]
+mod tests;

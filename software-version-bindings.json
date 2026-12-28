@@ -9,7 +9,8 @@
         "aux-common/Cargo.toml",
         "aux-common/crates/quickjs/Cargo.toml",
         "aux-common/crates/quickjs/rust-toolchain.toml",
-        "aux-common/rust-toolchain.toml"
+        "aux-common/rust-toolchain.toml",
+        "aux-common/fuzz/Cargo.toml"
       ],
       "pattern": "(?:channel|rust-version)\\s*=\\s*\"(?<value>[^\"]+)\"",
       "encoding": "plain"
@@ -259,6 +260,27 @@
         "aux-common/scripts/quickjs-scripts-test.sh"
       ],
       "pattern": "\\+(?<value>\\d+\\.\\d+\\.\\d+)",
+      "encoding": "plain"
+    },
+    {
+      "kind": "text",
+      "key": "tools.rust.version",
+      "template": "{{tools.rust.version}}",
+      "files": [
+        "aux-common/crates/buffered-writes/deployments/persistent-host.Dockerfile",
+        "aux-common/.github/workflows/ci.yml"
+      ],
+      "pattern": "(?:RUST_VERSION=|rustup toolchain install )(?<value>\\d+\\.\\d+\\.\\d+)",
+      "encoding": "plain"
+    },
+    {
+      "kind": "text",
+      "key": "tools.node.version",
+      "template": "{{tools.node.version}}",
+      "files": [
+        "aux-common/.tool-versions"
+      ],
+      "pattern": "nodejs (?<value>\\d+\\.\\d+\\.\\d+)",
       "encoding": "plain"
     }
   ],

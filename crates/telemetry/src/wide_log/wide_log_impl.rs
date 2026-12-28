@@ -89,12 +89,7 @@ where S: Subscriber + for<'span> LookupSpan<'span>
             attrs.record(&mut fields);
 
             let metadata = span.metadata();
-            let state = SpanState::new(
-                metadata.target(),
-                metadata.name(),
-                *metadata.level(),
-                fields,
-            );
+            let state = SpanState::new(metadata.name(), *metadata.level(), fields);
             span.extensions_mut().insert(state);
         }
     }
@@ -107,12 +102,7 @@ where S: Subscriber + for<'span> LookupSpan<'span>
                 let mut fields = self.new_span_fields();
                 values.record(&mut fields);
                 let metadata = span.metadata();
-                let state = SpanState::new(
-                    metadata.target(),
-                    metadata.name(),
-                    *metadata.level(),
-                    fields,
-                );
+                let state = SpanState::new(metadata.name(), *metadata.level(), fields);
                 span.extensions_mut().insert(state);
             }
         }
@@ -129,12 +119,7 @@ where S: Subscriber + for<'span> LookupSpan<'span>
                 let metadata = event.metadata();
                 let mut fields = self.new_span_fields();
                 event.record(&mut fields);
-                state.record_event(
-                    metadata.name(),
-                    metadata.target(),
-                    *metadata.level(),
-                    fields,
-                );
+                state.record_event(metadata.name(), *metadata.level(), fields);
             }
             return;
         }
@@ -189,8 +174,7 @@ impl WideLogLayer {
         };
 
         let entry = RootLogEntry {
-            target: root.target,
-            name: root.name,
+            span_name: Some(root.name),
             level: root.level,
             duration_ms: root.duration_ms,
             fields: root.fields.clone(),
@@ -224,12 +208,10 @@ impl WideLogLayer {
         let span_event = SpanEvent {
             level: *metadata.level(),
             name: metadata.name(),
-            target: metadata.target().to_string(),
             fields,
         };
         let entry = RootLogEntry {
-            target: metadata.target(),
-            name: metadata.name(),
+            span_name: None,
             level: *metadata.level(),
             duration_ms: 0.0,
             fields: self.new_span_fields(),
@@ -251,7 +233,7 @@ impl WideLogLayer {
     fn flatten_children_full(root: &mut SpanSnapshot) -> Vec<SpanSnapshot> {
         let mut result = Vec::new();
         for child in &mut root.children {
-            child.parent_target = Some(root.target);
+            child.parent_name = Some(root.name);
             child.depth = 1;
             result.extend(child.flatten());
         }

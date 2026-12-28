@@ -182,3 +182,37 @@ async fn given_non_clone_item_when_extension_client_is_shared_then_ipc_submissio
     server.shutdown(Duration::from_secs(1)).await.unwrap();
     assert!(serving.await.unwrap().is_ok());
 }
+
+#[tokio::test]
+async fn given_default_options_when_submitting_then_forward_without_extra_storage() {
+    let sink = AtomicSink::try_new(
+        SinkLimits::default(),
+        |attempt: WriteAttempt<u32>| async move {
+            assert_eq!(attempt.items(), &[42]);
+            Ok::<(), SinkError>(())
+        },
+    )
+    .unwrap();
+    let writer = BufferedWrites::builder("submission/v1", sink)
+        .with_clock(TestClock::new())
+        .build()
+        .unwrap();
+
+    let guard = alloc_counter::AllocationGuard::start(
+        module_path!(),
+        "submission_future",
+        file!(),
+        line!(),
+        None,
+    );
+    let submission = writer.add_write_item(42);
+    assert_eq!(guard.finish().allocation_count, 0);
+    let explicit = writer.add_write_item_with_options(99, buffered_writes::WriteOptions::new());
+    assert_eq!(
+        std::mem::size_of_val(&submission),
+        std::mem::size_of_val(&explicit)
+    );
+    drop(explicit);
+    assert!(submission.await.unwrap().is_buffered());
+    assert_eq!(writer.flush_writes().await.items_settled, 1);
+}

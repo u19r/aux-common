@@ -75,8 +75,10 @@ pub const FIELD_TRACE_FLAGS: &str = "trace_flags";
 pub const FIELD_TRACE_ID: &str = "trace_id";
 pub const FIELD_USER_ID: &str = "user_id";
 
-// Cover sub-millisecond reads through long provider calls without per-request
-// labels.
-pub(crate) const REQUEST_STORAGE_DURATION_BUCKETS_SECONDS: &[f64] =
-    &[0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0];
+// The exporter normalizes both ".ms" and "_ms" to the same suffix. Use the
+// same boundaries on every process so fleet percentiles can sum bucket rates.
+pub(crate) const DURATION_BUCKETS_MS: &[f64] = &[
+    0.1, 0.5, 1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0,
+    30000.0, 60000.0, 300000.0, 900000.0, 1800000.0, 3600000.0,
+];
 pub(crate) const METRICS_UPKEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);

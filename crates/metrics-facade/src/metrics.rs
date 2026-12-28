@@ -1,5 +1,6 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CounterMetric {
+    RouteMetricDroppedTotal,
     BufferedMeteringEventsTotal,
     BufferedMeteringItemsTotal,
     BufferedMeteringBytesTotal,
@@ -44,6 +45,7 @@ pub enum CounterMetric {
     AuthzApiTokenContextTotal,
     AuthzAxumDecisionTotal,
     AuthzAxumErrorTotal,
+    AuthzConfigPublicationStalledTotal,
     AuthzJwtVerifyTotal,
     AuthzProjectionOperationsTotal,
     AuthzTokenContextDenyTotal,
@@ -80,9 +82,13 @@ pub enum CounterMetric {
     BgJobsLockSkipsTotalMetric,
     BgJobsRunErrorsTotalMetric,
     BgJobsCapacityLimitedTotal,
+    BgJobsHandlerCutsTotal,
     BgJobsStoreOperationsTotal,
     BgJobsStoreOperationsReservedTotal,
     BgJobsRunsTotalMetric,
+    KeyProviderSignFailuresTotal,
+    ReadinessCheckFailuresTotal,
+    BgJobsDeadLetteredTotal,
     BgWorkerItemsProcessedTotalMetric,
     BgWorkerLeaseConflictsTotalMetric,
     BgWorkerProcessErrorsTotalMetric,
@@ -106,6 +112,7 @@ pub enum CounterMetric {
     MetricAuthnFraudReportTotal,
     MetricAuthnRecoveryAttemptTotal,
     MetricAuthnSessionAssuranceTotal,
+    MetricAuthnSessionCleanupFailuresTotal,
     MetricAuthnSupportInterventionTotal,
     MetricBlocklistBatchWriteRetryExhaustedTotal,
     MetricBlocklistBatchWriteRetryTotal,
@@ -134,6 +141,8 @@ pub enum CounterMetric {
     MetricNotificationsWorkerRunTotal,
     MetricOauthUserinfoFallbackTotal,
     MetricQueueEmptyReceivesTotal,
+    MetricQueueCallsCutTotal,
+    MetricImmediateHandlersCutTotal,
     MetricOutboxItemsProcessedTotal,
     ManagedTenantDecisionsTotal,
     ManagedTenantQuotaDenialsTotal,
@@ -221,6 +230,7 @@ impl CounterMetric {
     #[allow(clippy::too_many_lines)]
     pub const fn name(self) -> &'static str {
         match self {
+            Self::RouteMetricDroppedTotal => "route_metric_dropped_total",
             Self::BufferedMeteringEventsTotal => "buffered_metering_events_total",
             Self::BufferedMeteringItemsTotal => "buffered_metering_items_total",
             Self::BufferedMeteringBytesTotal => "buffered_metering_bytes_total",
@@ -303,6 +313,7 @@ impl CounterMetric {
             Self::AuthzApiTokenContextTotal => "authz.api.token_context_total",
             Self::AuthzAxumDecisionTotal => "authz.axum.decision_total",
             Self::AuthzAxumErrorTotal => "authz.axum.error_total",
+            Self::AuthzConfigPublicationStalledTotal => "authz.config_publication.stalled_total",
             Self::AuthzJwtVerifyTotal => "authz.jwt.verify_total",
             Self::AuthzProjectionOperationsTotal => "authz.projection.operations_total",
             Self::AuthzTokenContextDenyTotal => "authz.token_context_deny_total",
@@ -331,9 +342,13 @@ impl CounterMetric {
             Self::BgJobsLockSkipsTotalMetric => "bg.jobs.lock.skips.total",
             Self::BgJobsRunErrorsTotalMetric => "bg.jobs.run.errors.total",
             Self::BgJobsCapacityLimitedTotal => "bg.jobs.capacity.limited.total",
+            Self::BgJobsHandlerCutsTotal => "bg.jobs.handler.cuts.total",
             Self::BgJobsStoreOperationsTotal => "bg.jobs.store.operations.total",
             Self::BgJobsStoreOperationsReservedTotal => "bg.jobs.store.operations.reserved.total",
             Self::BgJobsRunsTotalMetric => "bg.jobs.runs.total",
+            Self::KeyProviderSignFailuresTotal => "key.provider.sign.failures.total",
+            Self::ReadinessCheckFailuresTotal => "readiness.check.failures.total",
+            Self::BgJobsDeadLetteredTotal => "bg.jobs.dead.lettered.total",
             Self::BgWorkerItemsProcessedTotalMetric => "bg.worker.items.processed.total",
             Self::BgWorkerLeaseConflictsTotalMetric => "bg.worker.lease.conflicts.total",
             Self::BgWorkerProcessErrorsTotalMetric => "bg.worker.process.errors.total",
@@ -368,6 +383,7 @@ impl CounterMetric {
             Self::MetricAuthnFraudReportTotal => "authn.fraud_report_total",
             Self::MetricAuthnRecoveryAttemptTotal => "authn.recovery_attempt_total",
             Self::MetricAuthnSessionAssuranceTotal => "authn.session_assurance_total",
+            Self::MetricAuthnSessionCleanupFailuresTotal => "authn_session_cleanup_failures_total",
             Self::MetricAuthnSupportInterventionTotal => "authn.support_intervention_total",
             Self::MetricBlocklistBatchWriteRetryExhaustedTotal => {
                 "blocklist.batch_write_retry_exhausted_total"
@@ -410,6 +426,8 @@ impl CounterMetric {
             Self::MetricNotificationsWorkerRunTotal => "notifications_worker_run_total",
             Self::MetricOauthUserinfoFallbackTotal => "authn.oauth.userinfo_fallback_total",
             Self::MetricQueueEmptyReceivesTotal => "jobs.immediate.empty.receives.total",
+            Self::MetricQueueCallsCutTotal => "jobs.immediate.queue.calls.cut.total",
+            Self::MetricImmediateHandlersCutTotal => "jobs.immediate.handlers.cut.total",
             Self::MetricOutboxItemsProcessedTotal => "jobs.immediate.outbox.items.processed.total",
             Self::ManagedTenantDecisionsTotal => "managed_tenant_decisions_total",
             Self::ManagedTenantQuotaDenialsTotal => "managed_tenant_quota_denials_total",
@@ -528,7 +546,9 @@ pub enum GaugeMetric {
 
     AnalyticsIngestionQueueDepthMetric,
     BackfillJobsConcurrentCount,
+    BgJobsControllerRestarts,
     BgJobsRunningCountMetric,
+    BgJobsUnservedOldestDelayMs,
     CustomDomainActivationStateTotalMetric,
     CustomDomainBillingStateTotalMetric,
     CustomDomainCertificateStateTotalMetric,
@@ -564,7 +584,9 @@ impl GaugeMetric {
 
             Self::AnalyticsIngestionQueueDepthMetric => "analytics_ingestion_queue_depth",
             Self::BackfillJobsConcurrentCount => "backfill.jobs.concurrent.count",
+            Self::BgJobsControllerRestarts => "bg.jobs.controller.restarts",
             Self::BgJobsRunningCountMetric => "bg.jobs.running.count",
+            Self::BgJobsUnservedOldestDelayMs => "bg.jobs.unserved.oldest.delay.ms",
             Self::CustomDomainActivationStateTotalMetric => "custom_domain_activation_state_total",
             Self::CustomDomainBillingStateTotalMetric => "custom_domain_billing_state_total",
             Self::CustomDomainCertificateStateTotalMetric => {
@@ -606,11 +628,12 @@ impl GaugeMetric {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HistogramMetric {
-    BufferedMeteringDurationSeconds,
-    BufferedMeteringBatchAgeSeconds,
+    AxumHttpRequestsDurationMs,
+    BufferedMeteringDurationMs,
+    BufferedMeteringBatchAgeMs,
 
-    BufferedMeteringAdmissionSeconds,
-    BufferedMeteringResponseReadySeconds,
+    BufferedMeteringAdmissionMs,
+    BufferedMeteringResponseReadyMs,
     AccessProfileOperationMs,
     AccessProfileCandidates,
     AccessProfileTransactionItems,
@@ -628,12 +651,12 @@ pub enum HistogramMetric {
     BgJobsRunDurationMsMetric,
     BgWorkerRunOnceMsMetric,
     /// Labels: `command`. Values must be compile-time constants.
-    BillingCommandDurationSeconds,
+    BillingCommandDurationMs,
     /// Labels: `queue`. Values must be compile-time constants.
-    BillingDueLagSeconds,
+    BillingDueLagMs,
     /// Labels: `provider_kind`, `operation_kind`, `outcome`. Values must be
     /// compile-time constants.
-    BillingProviderCallDurationSeconds,
+    BillingProviderCallDurationMs,
     BillingOperationUsageIngestionLagMs,
     BillingProviderPendingDurationMs,
     FoundationdbGetReadVersionLatencyMs,
@@ -656,7 +679,7 @@ pub enum HistogramMetric {
     StorageProviderStageLatencyMsMetric,
     StorageMultiRegionHeartbeatRttMsMetric,
     StorageOperationLatencyMsMetric,
-    HttpStorageOperationDurationSeconds,
+    HttpStorageOperationDurationMs,
     StreamTrimRuntimeMs,
     StreamTtlCleanupRuntimeMsMetric,
     TtlSweepRuntimeMs,
@@ -667,13 +690,12 @@ impl HistogramMetric {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::BufferedMeteringDurationSeconds => "buffered_metering_duration_seconds",
-            Self::BufferedMeteringBatchAgeSeconds => "buffered_metering_batch_age_seconds",
+            Self::AxumHttpRequestsDurationMs => "axum_http_requests_duration_ms",
+            Self::BufferedMeteringDurationMs => "buffered_metering_duration_ms",
+            Self::BufferedMeteringBatchAgeMs => "buffered_metering_batch_age_ms",
 
-            Self::BufferedMeteringAdmissionSeconds => "buffered_metering_admission_seconds",
-            Self::BufferedMeteringResponseReadySeconds => {
-                "buffered_metering_response_ready_seconds"
-            }
+            Self::BufferedMeteringAdmissionMs => "buffered_metering_admission_ms",
+            Self::BufferedMeteringResponseReadyMs => "buffered_metering_response_ready_ms",
             Self::AccessProfileOperationMs => "access_profiles.operation_ms",
             Self::AccessProfileCandidates => "access_profiles.candidates",
             Self::AccessProfileTransactionItems => "access_profiles.transaction_items",
@@ -690,9 +712,9 @@ impl HistogramMetric {
             Self::BgJobsDueDelayMs => "bg.jobs.due.delay.ms",
             Self::BgJobsRunDurationMsMetric => "bg.jobs.run.duration.ms",
             Self::BgWorkerRunOnceMsMetric => "bg.worker.run.once.ms",
-            Self::BillingCommandDurationSeconds => "billing_command_duration_seconds",
-            Self::BillingDueLagSeconds => "billing_due_lag_seconds",
-            Self::BillingProviderCallDurationSeconds => "billing_provider_call_duration_seconds",
+            Self::BillingCommandDurationMs => "billing_command_duration_ms",
+            Self::BillingDueLagMs => "billing_due_lag_ms",
+            Self::BillingProviderCallDurationMs => "billing_provider_call_duration_ms",
             Self::BillingOperationUsageIngestionLagMs => "billing_operation_usage_ingestion_lag_ms",
             Self::BillingProviderPendingDurationMs => "billing_provider_pending_duration_ms",
             Self::FoundationdbGetReadVersionLatencyMs => "foundationdb.get.read.version.latency.ms",
@@ -725,7 +747,7 @@ impl HistogramMetric {
             Self::StorageProviderStageLatencyMsMetric => "storage.provider.stage.latency.ms",
             Self::StorageMultiRegionHeartbeatRttMsMetric => "storage.multi.region.heartbeat.rtt.ms",
             Self::StorageOperationLatencyMsMetric => "storage.operation.latency.ms",
-            Self::HttpStorageOperationDurationSeconds => "http_storage_operation_duration_seconds",
+            Self::HttpStorageOperationDurationMs => "http_storage_operation_duration_ms",
             Self::StreamTrimRuntimeMs => "stream.trim.runtime.ms",
             Self::StreamTtlCleanupRuntimeMsMetric => "stream.ttl.cleanup.runtime.ms",
             Self::TtlSweepRuntimeMs => "ttl.sweep.runtime.ms",

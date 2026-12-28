@@ -1,3 +1,5 @@
+use futures_util::FutureExt as _;
+
 use super::{delivery::DeliveryTurn, state::Engine};
 use crate::{
     buffer::{
@@ -47,17 +49,16 @@ impl<T: Send + Sync + 'static> Engine<T> {
         self.flush_turn(None, true, deadline).await
     }
 
-    pub(super) async fn complete_buffer_operation<F, R>(
+    pub(super) fn complete_buffer_operation<F, R>(
         &self,
         deadline: Deadline,
         operation: impl FnOnce() -> F,
-    ) -> Result<R, BufferError>
+    ) -> impl Future<Output = Result<R, BufferError>>
     where
         F: std::future::Future<Output = Result<R, BufferError>>,
     {
         self.complete_engine_operation(deadline, operation)
-            .await
-            .unwrap_or(Err(BufferError::DeadlineExceeded))
+            .map(|outcome| outcome.unwrap_or(Err(BufferError::DeadlineExceeded)))
     }
 
     pub(crate) async fn inspect_now(
@@ -103,25 +104,29 @@ impl<T: Send + Sync + 'static> Engine<T> {
             return report;
         };
         while !deadline.is_expired_at(self.cfg.clock.now_instant()) {
-            let snapshot = match self.inspect_flush_capacity(deadline, &mut report).await {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    report.buffer_error = Some(error);
+            let policy_eligible = {
+                let snapshot = match self.inspect_flush_capacity(deadline, &mut report).await {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        report.buffer_error = Some(error);
+                        break;
+                    }
+                };
+                if snapshot.unsettled_items == 0 {
+                    self.maybe_restore_buffered_mode(true);
                     break;
                 }
+                let fallback_due =
+                    snapshot.stats.oldest_age() >= self.cfg.delivery_policy.fallback_age;
+                let policy_eligible = force_all_ages
+                    || self.cfg.flush_policy.should_flush(&snapshot.stats)
+                    || (fallback_due && self.mode_and_health().1 != SinkHealth::Closed);
+                if !policy_eligible && snapshot.claimable_sealed_batches == 0 {
+                    break;
+                }
+                policy_eligible
             };
-            if snapshot.unsettled_items == 0 {
-                self.maybe_restore_buffered_mode(true);
-                break;
-            }
-            let fallback_due = snapshot.stats.oldest_age() >= self.cfg.delivery_policy.fallback_age;
-            let policy_eligible = force_all_ages
-                || self.cfg.flush_policy.should_flush(&snapshot.stats)
-                || (fallback_due && self.mode_and_health().1 != SinkHealth::Closed);
-            if !policy_eligible && snapshot.claimable_sealed_batches == 0 {
-                break;
-            }
-            let Some(leased) = self
+            let Some(mut leased) = self
                 .claim_and_seal_next(
                     max_watermark,
                     policy_eligible,
@@ -134,7 +139,7 @@ impl<T: Send + Sync + 'static> Engine<T> {
                 break;
             };
             if !DeliveryTurn::new(self, deadline, &mut report)
-                .deliver(leased, force_all_ages)
+                .deliver(&mut leased, force_all_ages)
                 .await
             {
                 break;

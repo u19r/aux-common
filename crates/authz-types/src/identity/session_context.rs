@@ -2,52 +2,77 @@
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::AcrLevel;
 
 /// Authentication state captured at evaluation time.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
-#[schema(example = json!({
-    "acr": "multi_factor",
-    "amr": ["pwd", "otp"],
-    "auth_time": 1739611200,
-    "mfa_time": 1739611300,
-    "sso_session": false,
-    "sso_provider": null,
-    "saml_authenticated": false,
-    "saml_expires_at": null
-}))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(example = json!({
+        "acr": "multi_factor",
+        "amr": ["pwd", "otp"],
+        "auth_time": 1739611200,
+        "mfa_time": 1739611300,
+        "sso_session": false,
+        "sso_provider": null,
+        "saml_authenticated": false,
+        "saml_expires_at": null
+    })))]
 pub struct SessionContext {
     /// Current Authentication Context Class Reference.
-    #[schema(default = "none", example = "multi_factor")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(default = "none", example = "multi_factor")
+    )]
     pub acr: AcrLevel,
     /// Authentication Methods References used to establish the session.
     #[serde(default)]
-    #[schema(max_items = 10, example = json!(["pwd", "otp"]))]
+    #[cfg_attr(feature = "openapi", schema(max_items = 10, example = json!(["pwd", "otp"])))]
     pub amr: Vec<String>,
     /// Initial authentication time (seconds since epoch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = true, minimum = 0, example = 1739611200)]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(nullable = true, minimum = 0, example = 1739611200)
+    )]
     pub auth_time: Option<i64>,
     /// Time of last MFA (seconds since epoch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = true, minimum = 0, example = 1739611300)]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(nullable = true, minimum = 0, example = 1739611300)
+    )]
     pub mfa_time: Option<i64>,
     /// Whether session came from SSO.
     #[serde(default)]
-    #[schema(default = false, example = false)]
+    #[cfg_attr(feature = "openapi", schema(default = false, example = false))]
     pub sso_session: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Upstream SSO provider name or identifier when `sso_session=true`.
-    #[schema(nullable = true, min_length = 1, max_length = 250, example = "okta")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(nullable = true, min_length = 1, max_length = 250, example = "okta")
+    )]
     pub sso_provider: Option<String>,
     #[serde(default)]
-    #[schema(default = false, example = false)]
+    #[cfg_attr(feature = "openapi", schema(default = false, example = false))]
     pub saml_authenticated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = true, minimum = 0, example = 1739614900)]
-    pub saml_expires_at: Option<i64>,
+    /// End of the SAML assertion's validity, as RFC 3339 UTC with millisecond
+    /// precision (`2026-01-02T03:04:05.678Z`), the form of every AuxFn `_at`
+    /// field.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_millis",
+        deserialize_with = "deserialize_millis"
+    )]
+    #[cfg_attr(feature = "openapi", schema(
+            value_type = Option<String>,
+            format = DateTime,
+            nullable = true,
+            example = "2026-01-02T03:04:05.678Z"
+        ))]
+    pub saml_expires_at: Option<Timestamp>,
 }
 
 impl SessionContext {
@@ -152,6 +177,26 @@ impl SessionContext {
             saml_expires_at: None,
         })
     }
+}
+
+/// Prints the one wire spelling of an `_at` instant: exactly three fractional
+/// digits and `Z`.
+fn serialize_millis<S>(value: &Option<Timestamp>, serializer: S) -> Result<S::Ok, S::Error>
+where S: serde::Serializer {
+    match value {
+        Some(value) => serializer.collect_str(&format_args!("{value:.3}")),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Accepts any RFC 3339 instant and keeps millisecond precision, as AuxFn
+/// stores instants.
+fn deserialize_millis<'de, D>(deserializer: D) -> Result<Option<Timestamp>, D::Error>
+where D: serde::Deserializer<'de> {
+    Option::<Timestamp>::deserialize(deserializer)?
+        .map(|value| Timestamp::from_millisecond(value.as_millisecond()))
+        .transpose()
+        .map_err(serde::de::Error::custom)
 }
 
 fn elapsed_seconds(now_seconds: i64, event_seconds: i64) -> Option<u64> {

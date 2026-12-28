@@ -1215,7 +1215,7 @@ async fn concurrent_negative_misses_share_one_fetch_without_negative_caching() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn given_cancelled_leader_when_followers_wait_then_they_fail_and_a_later_call_retries() {
+async fn given_cancelled_leader_when_followers_wait_then_one_takes_over_and_all_get_its_value() {
     let calls = Arc::new(AtomicUsize::new(0));
     let first_started = Arc::new(Notify::new());
     let fetch: FetchFn<String, usize, ()> = {
@@ -1246,23 +1246,25 @@ async fn given_cancelled_leader_when_followers_wait_then_they_fail_and_a_later_c
         tokio::spawn(async move { cache.get_or_fetch(&key).await })
     };
     first_started.notified().await;
-    let follower = {
-        let cache = cache.clone();
-        let key = key.clone();
-        tokio::spawn(async move { cache.get_or_fetch(&key).await })
-    };
-    await_load_subscribers(&cache, 2).await;
+    let followers: Vec<_> = (0..3)
+        .map(|_| {
+            let cache = cache.clone();
+            let key = key.clone();
+            tokio::spawn(async move { cache.get_or_fetch(&key).await })
+        })
+        .collect();
+    await_load_subscribers(&cache, 4).await;
     leader.abort();
 
-    assert_eq!(
-        Err(()),
-        tokio::time::timeout(Duration::from_secs(1), follower)
-            .await
-            .expect("follower unblocked")
-            .expect("follower task")
-    );
-    assert_eq!(1, calls.load(Ordering::SeqCst));
-    assert_eq!(Ok(Some(9)), cache.get_or_fetch(&key).await);
+    for follower in followers {
+        assert_eq!(
+            Ok(Some(9)),
+            tokio::time::timeout(Duration::from_secs(1), follower)
+                .await
+                .expect("follower unblocked")
+                .expect("follower task")
+        );
+    }
     assert_eq!(2, calls.load(Ordering::SeqCst));
     assert_eq!(0, cache.stats().active_loads);
 }
@@ -1338,7 +1340,8 @@ async fn given_source_error_when_followers_wait_then_they_share_it_without_retry
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn given_panicking_leader_when_followers_wait_then_they_fail_and_a_later_call_retries() {
+async fn given_panicking_leader_when_a_follower_waits_then_only_the_leader_fails_and_the_follower_loads()
+ {
     let calls = Arc::new(AtomicUsize::new(0));
     let first_started = Arc::new(Notify::new());
     let release_first = Arc::new(Notify::new());
@@ -1381,8 +1384,7 @@ async fn given_panicking_leader_when_followers_wait_then_they_fail_and_a_later_c
     release_first.notify_one();
 
     assert!(leader.await.expect_err("leader must panic").is_panic());
-    assert_eq!(Err(()), follower.await.expect("follower task"));
-    assert_eq!(1, calls.load(Ordering::SeqCst));
+    assert_eq!(Ok(Some(13)), follower.await.expect("follower task"));
     assert_eq!(Ok(Some(13)), cache.get_or_fetch(&key).await);
     assert_eq!(2, calls.load(Ordering::SeqCst));
     assert_eq!(0, cache.stats().active_loads);

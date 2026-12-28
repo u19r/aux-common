@@ -127,6 +127,7 @@ fn given_the_closed_event_set_when_observing_then_every_variant_has_a_bounded_sh
             attempt: AttemptBucket::Few,
         },
         JobEvent::DeadLettered {
+            kind: None,
             queue: queue.clone(),
             outcome: code,
         },

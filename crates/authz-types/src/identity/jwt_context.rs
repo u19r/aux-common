@@ -1,31 +1,31 @@
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 #[allow(unused_imports)]
 use serde_json::json;
-use utoipa::ToSchema;
 
 /// JWT-provided entity context populated from claims or UserInfo.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
-#[schema(example = json!({
-    "orgs": [{ "org_id": "org_123" }],
-    "groups": [{ "group_id": "group_456", "org_id": "org_123", "role": "member" }],
-    "roles": [{ "role_id": "role_reader", "scope": { "org": { "org_id": "org_123" } } }],
-    "orgs_complete": true,
-    "groups_complete": true,
-    "roles_complete": true,
-    "claims_complete": true
-}))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(example = json!({
+        "orgs": [{ "org_id": "org_123" }],
+        "groups": [{ "group_id": "group_456", "org_id": "org_123", "role": "member" }],
+        "roles": [{ "role_id": "role_reader", "scope": { "org": { "org_id": "org_123" } } }],
+        "orgs_complete": true,
+        "groups_complete": true,
+        "roles_complete": true,
+        "claims_complete": true
+    })))]
 pub struct JwtContext {
     /// Organizations the user belongs to.
     #[serde(default, deserialize_with = "deserialize_bounded_orgs")]
-    #[schema(max_items = 500)]
+    #[cfg_attr(feature = "openapi", schema(max_items = 500))]
     pub orgs: Vec<OrgMembership>,
     /// Groups the user belongs to.
     #[serde(default, deserialize_with = "deserialize_bounded_groups")]
-    #[schema(max_items = 1000)]
+    #[cfg_attr(feature = "openapi", schema(max_items = 1000))]
     pub groups: Vec<GroupMembership>,
     /// Role assignments for the user.
     #[serde(default, deserialize_with = "deserialize_bounded_roles")]
-    #[schema(max_items = 500)]
+    #[cfg_attr(feature = "openapi", schema(max_items = 500))]
     pub roles: Vec<RoleAssignment>,
     /// Whether organization memberships are complete (not omitted or
     /// truncated).
@@ -33,72 +33,103 @@ pub struct JwtContext {
     /// Absence means absence of evidence: a projection that omits this flag
     /// is incomplete and grants no JWT roles.
     #[serde(default)]
-    #[schema(default = false, example = true)]
+    #[cfg_attr(feature = "openapi", schema(default = false, example = true))]
     pub orgs_complete: bool,
     /// Whether group memberships are complete (not omitted or truncated).
     #[serde(default)]
-    #[schema(default = false, example = true)]
+    #[cfg_attr(feature = "openapi", schema(default = false, example = true))]
     pub groups_complete: bool,
     /// Whether role assignments are complete (not omitted or truncated).
     #[serde(default)]
-    #[schema(default = false, example = true)]
+    #[cfg_attr(feature = "openapi", schema(default = false, example = true))]
     pub roles_complete: bool,
     /// Whether this context is complete (not truncated).
     #[serde(default)]
-    #[schema(default = false, example = true)]
+    #[cfg_attr(feature = "openapi", schema(default = false, example = true))]
     pub claims_complete: bool,
 }
 
 /// User's membership in an organization.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct OrgMembership {
     /// Organization identifier the user belongs to.
-    #[schema(min_length = 1, max_length = 58, example = "org_123")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(min_length = 1, max_length = 58, example = "org_123")
+    )]
     pub org_id: String,
 }
 
 /// User's membership in a group.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct GroupMembership {
     /// Group identifier the user belongs to.
-    #[schema(min_length = 1, max_length = 58, example = "group_456")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(min_length = 1, max_length = 58, example = "group_456")
+    )]
     pub group_id: String,
     /// Organization that owns the group.
-    #[schema(min_length = 1, max_length = 58, example = "org_123")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(min_length = 1, max_length = 58, example = "org_123")
+    )]
     pub org_id: String,
     /// Group role is tenant-defined free-form string.
-    #[schema(min_length = 1, max_length = 58, example = "member")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(min_length = 1, max_length = 58, example = "member")
+    )]
     pub role: String,
 }
 
 /// Role assignment for a user.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RoleAssignment {
     /// Role identifier assigned to the subject.
-    #[schema(min_length = 1, max_length = 58, example = "role_reader")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(min_length = 1, max_length = 58, example = "role_reader")
+    )]
     pub role_id: String,
     /// Scope attached to the role assignment.
-    #[schema(example = json!({ "org": { "org_id": "org_123" } }))]
+    #[cfg_attr(feature = "openapi", schema(example = json!({ "org": { "org_id": "org_123" } })))]
     pub scope: RoleScope,
 }
 
 /// Scope of a role assignment.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RoleScope {
     Global,
     Org {
-        #[schema(min_length = 1, max_length = 58, example = "org_123")]
+        #[cfg_attr(
+            feature = "openapi",
+            schema(min_length = 1, max_length = 58, example = "org_123")
+        )]
         org_id: String,
     },
     Group {
-        #[schema(min_length = 1, max_length = 58, example = "group_456")]
+        #[cfg_attr(
+            feature = "openapi",
+            schema(min_length = 1, max_length = 58, example = "group_456")
+        )]
         group_id: String,
     },
     Resource {
-        #[schema(min_length = 1, max_length = 58, example = "document")]
+        #[cfg_attr(
+            feature = "openapi",
+            schema(min_length = 1, max_length = 58, example = "document")
+        )]
         resource_type: String,
-        #[schema(min_length = 1, max_length = 58, example = "doc_789")]
+        #[cfg_attr(
+            feature = "openapi",
+            schema(min_length = 1, max_length = 58, example = "doc_789")
+        )]
         resource_id: String,
     },
 }

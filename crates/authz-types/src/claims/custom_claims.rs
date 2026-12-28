@@ -11,9 +11,13 @@ use crate::{
 };
 
 /// Bounded non-structural access-token claims.
+///
+/// The map is private so `try_new`, `Default` and `Deserialize` are the only
+/// constructors: a structural name would otherwise overwrite canonical token
+/// fields when the claims are flattened into an access token.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CustomClaims {
-    pub claims: Map<String, Value>,
+    claims: Map<String, Value>,
 }
 
 impl CustomClaims {

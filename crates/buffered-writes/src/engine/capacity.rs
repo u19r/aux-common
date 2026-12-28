@@ -1,4 +1,4 @@
-use super::{admission_record::StagingReservation, state::Engine};
+use super::state::Engine;
 use crate::{
     buffer::{BufferInspectRequest, BufferSnapshot},
     configuration::{Deadline, OperationId},
@@ -6,39 +6,14 @@ use crate::{
 };
 
 impl<T: Send + Sync + 'static> Engine<T> {
-    pub(super) async fn reserve_staging(
-        &self,
-        deadline: Deadline,
-        operation_id: Option<&OperationId>,
-    ) -> Result<StagingReservation<'_>, WriteError> {
-        let turn = self
-            .complete_engine_operation(deadline, || self.admission_turn.lock())
-            .await
-            .ok_or(WriteError::DeadlineExceeded {
-                operation_id: operation_id.cloned(),
-                accepted: false,
-            })?;
-        loop {
-            match self.available_staging_bytes(deadline, operation_id).await {
-                Err(WriteError::Full)
-                    if self.cfg.capacity.backpressure_policy()
-                        == crate::BackpressurePolicy::WaitUntilDeadline =>
-                {
-                    self.wait_for_capacity(deadline, operation_id).await?;
-                }
-                Err(error) => return Err(error),
-                Ok(available_bytes) => {
-                    return Ok(StagingReservation::new(turn, available_bytes));
-                }
-            }
-        }
-    }
-
     pub(super) async fn wait_for_capacity(
         &self,
         deadline: Deadline,
         operation_id: Option<&OperationId>,
     ) -> Result<(), WriteError> {
+        if self.cfg.capacity.backpressure_policy() == crate::BackpressurePolicy::RejectFull {
+            return Err(WriteError::Full);
+        }
         if self.admissions.is_closed() {
             return Err(WriteError::Closed);
         }
@@ -59,25 +34,39 @@ impl<T: Send + Sync + 'static> Engine<T> {
         .ok_or_else(expired)
     }
 
-    pub(super) async fn available_staging_bytes(
+    pub(super) async fn reserve_staging_bytes(
         &self,
         deadline: Deadline,
         operation_id: Option<&OperationId>,
     ) -> Result<usize, WriteError> {
-        if self.admissions.is_closed() {
-            return Err(WriteError::Closed);
+        loop {
+            if self.admissions.is_closed() {
+                return Err(WriteError::Closed);
+            }
+            self.reconcile_uncertain_admissions(deadline).await;
+            let snapshot = self
+                .inspect_staging_capacity(deadline, operation_id)
+                .await?;
+            self.validate_retained_capacity(&snapshot)?;
+            if let Some(bytes) = self.available_staging_bytes(&snapshot, operation_id) {
+                return Ok(bytes);
+            }
+            drop(snapshot);
+            self.wait_for_capacity(deadline, operation_id).await?;
         }
-        self.reconcile_uncertain_admissions(deadline).await;
-        let snapshot = self
-            .inspect_staging_capacity(deadline, operation_id)
-            .await?;
-        self.validate_retained_capacity(&snapshot)?;
+    }
+
+    fn available_staging_bytes(
+        &self,
+        snapshot: &BufferSnapshot,
+        operation_id: Option<&OperationId>,
+    ) -> Option<usize> {
         if snapshot.admission.is_some() {
-            return Ok(self.cfg.capacity.byte_limit());
+            return Some(self.cfg.capacity.byte_limit());
         }
         let (pending_items, pending_bytes) = self.admissions.pending_capacity(operation_id);
         if snapshot.stats.items().saturating_add(pending_items) >= self.cfg.capacity.item_limit() {
-            return Err(WriteError::Full);
+            return None;
         }
         let protected = snapshot
             .stats
@@ -85,10 +74,7 @@ impl<T: Send + Sync + 'static> Engine<T> {
             .saturating_sub(snapshot.reclaimable_bytes)
             .saturating_add(pending_bytes);
         let available = self.cfg.capacity.byte_limit().saturating_sub(protected);
-        if available == 0 {
-            return Err(WriteError::Full);
-        }
-        Ok(available)
+        (available > 0).then_some(available)
     }
 
     async fn inspect_staging_capacity(

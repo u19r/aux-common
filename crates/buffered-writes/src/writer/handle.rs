@@ -66,40 +66,45 @@ impl<T: Send + Sync + 'static> BufferedWrites<T> {
         self.engine.mode_and_health()
     }
 
-    pub async fn add_write_item(&self, item: T) -> Result<Admission, WriteError> {
+    pub fn add_write_item(&self, item: T) -> impl Future<Output = Result<Admission, WriteError>> {
         self.add_write_item_with_options(item, WriteOptions::new())
-            .await
     }
 
-    pub async fn add_scoped_write(&self, scoped: ScopedWrite<T>) -> Result<Admission, WriteError> {
+    pub fn add_scoped_write(
+        &self,
+        scoped: ScopedWrite<T>,
+    ) -> impl Future<Output = Result<Admission, WriteError>> {
         let (scope, item) = scoped.into_parts();
         self.add_write_item_with_options(item, WriteOptions::new().with_scope(scope))
-            .await
     }
 
-    pub async fn add_write_item_with_options(
+    pub fn add_write_item_with_options(
         &self,
         item: T,
         options: WriteOptions,
-    ) -> Result<Admission, WriteError> {
-        self.engine.admit_factory(|| Ok(item), options).await
+    ) -> impl Future<Output = Result<Admission, WriteError>> {
+        self.engine.admit_factory(move || Ok(item), options)
     }
 
-    pub async fn add_write_item_with<F>(&self, create: F) -> Result<Admission, WriteError>
-    where F: FnOnce() -> Result<T, EncodeError> + Send {
-        self.add_write_item_with_and_options(create, WriteOptions::new())
-            .await
-    }
-
-    pub async fn add_write_item_with_and_options<F>(
+    pub fn add_write_item_with<F>(
         &self,
         create: F,
-        options: WriteOptions,
-    ) -> Result<Admission, WriteError>
+    ) -> impl Future<Output = Result<Admission, WriteError>>
     where
         F: FnOnce() -> Result<T, EncodeError> + Send,
     {
-        self.engine.admit_factory(create, options).await
+        self.add_write_item_with_and_options(create, WriteOptions::new())
+    }
+
+    pub fn add_write_item_with_and_options<F>(
+        &self,
+        create: F,
+        options: WriteOptions,
+    ) -> impl Future<Output = Result<Admission, WriteError>>
+    where
+        F: FnOnce() -> Result<T, EncodeError> + Send,
+    {
+        self.engine.admit_factory(create, options)
     }
 
     pub async fn after_response(&self) -> FlushReport {

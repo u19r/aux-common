@@ -387,7 +387,6 @@ impl HttpClient {
 }
 
 struct RequestAttempts<'a> {
-    first_request: Option<Request>,
     base_request: Option<Request>,
     retry: &'a RetryConfig,
     observer: Option<&'a Arc<dyn HttpRequestObserver>>,
@@ -407,9 +406,11 @@ impl<'a> RequestAttempts<'a> {
         observer: Option<&'a Arc<dyn HttpRequestObserver>>,
         deadline: Option<tokio::time::Instant>,
     ) -> Self {
-        let first_request = request.try_clone();
-        let can_retry = first_request.is_some() && retry.should_retry_method(request.method());
-        let max_retries = if can_retry { retry.max_retries } else { 0 };
+        let max_retries = if retry.should_retry_method(request.method()) {
+            retry.max_retries
+        } else {
+            0
+        };
         Self {
             retry,
             observer,
@@ -419,21 +420,21 @@ impl<'a> RequestAttempts<'a> {
             attempt: 0,
             deadline,
             dispatched: false,
-            first_request,
             base_request: Some(request),
         }
     }
 
     fn next_request(&mut self) -> Result<Request> {
-        let mut request = if self.attempt == 0 {
-            self.first_request
-                .take()
-                .or_else(|| self.base_request.take())
-                .ok_or(HttpRequestError::RequestNotCloneable)?
+        // Retain a template only while another attempt is possible. A
+        // streaming request cannot be replayed, so send it exactly once.
+        let mut request = if self.attempt < self.max_retries
+            && let Some(copy) = self.base_request.as_ref().and_then(Request::try_clone)
+        {
+            copy
         } else {
+            self.max_retries = self.attempt;
             self.base_request
-                .as_ref()
-                .and_then(reqwest::Request::try_clone)
+                .take()
                 .ok_or(HttpRequestError::RequestNotCloneable)?
         };
         if let Some(deadline) = self.deadline {
@@ -679,25 +680,20 @@ fn cache_ttl_from_headers(headers: &HeaderMap, fallback: Duration) -> Duration {
     if let Some(cache_control) = headers.get(CACHE_CONTROL)
         && let Ok(cache_control) = cache_control.to_str()
     {
-        let directives = cache_control
-            .split(',')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .collect::<Vec<_>>();
-
-        if directives
-            .iter()
-            .any(|directive| directive == "no-store" || directive == "no-cache")
-        {
-            return Duration::ZERO;
-        }
-
-        for part in directives {
-            if let Some(rest) = part.strip_prefix("max-age=")
-                && let Ok(seconds) = rest.parse::<u64>()
+        let mut max_age = None;
+        for part in cache_control.split(',').map(str::trim) {
+            if part.eq_ignore_ascii_case("no-store") || part.eq_ignore_ascii_case("no-cache") {
+                return Duration::ZERO;
+            }
+            if max_age.is_none()
+                && let Some((name, value)) = part.split_once('=')
+                && name.eq_ignore_ascii_case("max-age")
+                && let Ok(seconds) = value.parse::<u64>()
             {
-                return Duration::from_secs(seconds);
+                max_age = Some(Duration::from_secs(seconds));
             }
         }
+        return max_age.unwrap_or(fallback);
     }
     fallback
 }

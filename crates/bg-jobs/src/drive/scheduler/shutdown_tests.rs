@@ -179,9 +179,19 @@ struct RecordingScheduler {
 
 impl WakeScheduler for RecordingScheduler {
     fn sleep(&self, delay: Duration) -> Result<WakeFuture, WakeSchedulerError> {
-        let future = self.profile.sleep(delay)?;
-        let _ = self.sleep_sender.send(delay);
-        Ok(future)
+        let mut future = self.profile.sleep(delay)?;
+        let sender = self.sleep_sender.clone();
+        let mut has_registered_waker = false;
+        Ok(Box::pin(std::future::poll_fn(move |context| {
+            let result = future.as_mut().poll(context);
+            if result.is_pending() && !has_registered_waker {
+                // Sleep creation precedes waker registration. Tests may
+                // advance time only after this inner pending poll.
+                has_registered_waker = true;
+                let _ = sender.send(delay);
+            }
+            result
+        })))
     }
 }
 
@@ -238,7 +248,7 @@ fn wake_driven_block_on<F: Future>(
         .expect("signal receiver");
     let waker = Waker::from(Arc::clone(&signal));
     let mut context = Context::from_waker(&waker);
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     loop {
         if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
             return output;
@@ -376,30 +386,39 @@ fn given_a_wake_driven_executor_when_shutdown_is_requested_then_drive_is_woken()
 
     let (signal_sender, signal_receiver) = mpsc::channel();
     let (wake_sender, wake_receiver) = mpsc::channel();
+    let (report_sender, report_receiver) = mpsc::channel();
     let runner = Arc::clone(&system);
     let drive = thread::spawn(move || {
-        wake_driven_block_on(
+        let result = wake_driven_block_on(
             runner.drive(drive_request(), Timestamp::ZERO, || MonotonicDeadline::ZERO),
             signal_sender,
             wake_sender,
-        )
+        );
+        let _ = report_sender.send(result);
     });
-    let signal = signal_receiver.recv().expect("wake-driven executor starts");
-    started_rx.recv().expect("handler starts before shutdown");
+    let signal = signal_receiver
+        .recv_timeout(Duration::from_secs(2))
+        .expect("wake-driven executor starts");
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("handler starts before shutdown");
     sleep_receiver
-        .recv()
+        .recv_timeout(Duration::from_secs(2))
         .expect("handler deadline is scheduled");
     while wake_receiver.try_recv().is_ok() {}
 
     system.request_shutdown();
-    sleep_receiver.recv().expect("shutdown grace is scheduled");
+    sleep_receiver
+        .recv_timeout(Duration::from_secs(2))
+        .expect("shutdown grace is scheduled");
     profile.advance(Duration::from_millis(50));
-    let woke = wake_receiver.recv().is_ok();
+    let woke = wake_receiver.recv_timeout(Duration::from_secs(2)).is_ok();
     signal.wake_executor();
-    let report = drive
-        .join()
-        .expect("wake-driven shutdown drive joins")
+    let report = report_receiver
+        .recv_timeout(Duration::from_secs(2))
+        .expect("wake-driven shutdown drive finishes")
         .expect("drive reports");
+    drive.join().expect("wake-driven shutdown drive joins");
 
     assert!(woke, "shutdown must wake a pending drive future");
     assert_eq!(report.stop_reason, DriveStopReason::Shutdown);
@@ -612,28 +631,35 @@ fn given_a_wake_driven_executor_when_handler_deadline_expires_then_drive_is_woke
 
     let (signal_sender, signal_receiver) = mpsc::channel();
     let (wake_sender, wake_receiver) = mpsc::channel();
+    let (report_sender, report_receiver) = mpsc::channel();
     let runner = Arc::clone(&system);
     let drive = thread::spawn(move || {
-        wake_driven_block_on(
+        let result = wake_driven_block_on(
             runner.drive(request, Timestamp::ZERO, clock),
             signal_sender,
             wake_sender,
-        )
+        );
+        let _ = report_sender.send(result);
     });
-    let signal = signal_receiver.recv().expect("wake-driven executor starts");
-    started_rx.recv().expect("handler starts before deadline");
+    let signal = signal_receiver
+        .recv_timeout(Duration::from_secs(2))
+        .expect("wake-driven executor starts");
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("handler starts before deadline");
     sleep_receiver
-        .recv()
+        .recv_timeout(Duration::from_secs(2))
         .expect("handler deadline is scheduled");
     while wake_receiver.try_recv().is_ok() {}
 
     profile.advance(Duration::from_millis(250));
-    let woke = wake_receiver.recv().is_ok();
+    let woke = wake_receiver.recv_timeout(Duration::from_secs(2)).is_ok();
     signal.wake_executor();
-    let report = drive
-        .join()
-        .expect("wake-driven deadline drive joins")
+    let report = report_receiver
+        .recv_timeout(Duration::from_secs(2))
+        .expect("wake-driven deadline drive finishes")
         .expect("drive reports");
+    drive.join().expect("wake-driven deadline drive joins");
 
     assert!(woke, "handler deadline must wake a pending drive future");
     assert_eq!(report.stop_reason, DriveStopReason::Deadline);

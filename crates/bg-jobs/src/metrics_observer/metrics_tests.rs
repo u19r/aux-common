@@ -46,6 +46,7 @@ fn given_every_lifecycle_event_when_observed_then_counter_histogram_and_gauge_pa
             attempt: AttemptBucket::Many,
         },
         JobEvent::DeadLettered {
+            kind: Some(JobKind::try_new("send").unwrap()),
             queue: queue.clone(),
             outcome: code,
         },

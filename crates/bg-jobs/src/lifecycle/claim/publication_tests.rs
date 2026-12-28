@@ -131,7 +131,7 @@ fn given_pending_destination_publication_when_claiming_then_no_usable_claim_is_r
     let store = FakeStore::new();
     let engine = publishing_system(store, Publication::Wait, destination.clone(), clock.clone());
     block_on(engine.enqueue_raw(low_volume_job(1, Timestamp::ZERO), Timestamp::ZERO)).unwrap();
-    let mut claim = Box::pin(engine.claim(JobId::from([1; 16]), Timestamp::ZERO));
+    let mut claim = std::pin::pin!(engine.claim(JobId::from([1; 16]), Timestamp::ZERO));
     let mut context = Context::from_waker(Waker::noop());
     assert!(claim.as_mut().poll(&mut context).is_pending());
     assert_eq!(destination.executions.load(Ordering::SeqCst), 0);
@@ -291,7 +291,7 @@ fn given_pending_publication_when_bounded_claim_expires_then_no_handler_authorit
     block_on(engine.enqueue_raw(low_volume_job(95, Timestamp::ZERO), Timestamp::ZERO)).unwrap();
     let millis = std::sync::atomic::AtomicI64::new(0);
     let now = || Ok(Timestamp::from_millis(millis.load(Ordering::SeqCst)));
-    let mut pending = Box::pin(bounded_claim(
+    let mut pending = std::pin::pin!(bounded_claim(
         &engine,
         id,
         super::ClaimDeadline {
@@ -312,7 +312,7 @@ fn given_pending_publication_when_bounded_claim_expires_then_no_handler_authorit
 }
 
 #[test]
-fn given_acknowledged_remote_claim_when_short_drive_stops_then_registered_lease_is_preserved() {
+fn given_acknowledged_remote_claim_when_short_drive_stops_then_the_claim_is_given_back_unexecuted() {
     let destination = Destination::default();
     let profile = TestProfile::new();
     let engine = publishing_system(
@@ -335,7 +335,7 @@ fn given_acknowledged_remote_claim_when_short_drive_stops_then_registered_lease_
         finish_by: MonotonicDeadline::from_nanos(5_000_000),
     })
     .unwrap();
-    let mut drive = Box::pin(engine.drive(request, Timestamp::ZERO, || {
+    let mut drive = std::pin::pin!(engine.drive(request, Timestamp::ZERO, || {
         MonotonicDeadline::from_nanos(nanos.load(Ordering::SeqCst))
     }));
     let mut context = Context::from_waker(Waker::noop());
@@ -348,15 +348,14 @@ fn given_acknowledged_remote_claim_when_short_drive_stops_then_registered_lease_
     profile.advance(Duration::from_millis(6));
     assert!(
         matches!(drive.as_mut().poll(&mut context), Poll::Ready(Ok(report))
-        if report.stop_reason == crate::DriveStopReason::Deadline)
+        if report.counts.retried == 1)
     );
     let key = crate::keys::job_key(engine.namespace(), &id).unwrap();
     let encoded = block_on(engine.store().get(key)).unwrap().unwrap();
     let record = crate::codec::decode_job_record(&encoded).unwrap();
     assert!(
-        matches!(record.state, JobState::Leased(lease)
-        if lease.expires_at == Timestamp::from_millis(1000)),
-        "a remote descriptor cannot authorize a shortened source lease"
+        matches!(record.state, JobState::Scheduled),
+        "the next claim gets a higher fence than the published one"
     );
     assert_eq!(destination.executions.load(Ordering::SeqCst), 0);
 }

@@ -87,7 +87,7 @@ alongside that host's event loop. The built-in `run` performs this wiring withou
 a second serve/run owner before another provider registration; cancelling the active future releases
 that reservation, while shutdown prevents restart.
 
-## IPC version 2
+## IPC version 1
 
 Each connection carries one request and response: a four-byte unsigned big-endian length followed
 by UTF-8 JSON. A frame must contain 1–1,048,576 bytes. Readers reject its length before allocation;
@@ -102,7 +102,7 @@ A submission is:
 
 ```json
 {
-  "version": 2,
+  "version": 1,
   "auth_token": "configured-capability-token",
   "command": {
     "Submit": {
@@ -144,11 +144,11 @@ idempotent maximum-register destination for numeric inputs. This demonstrates pr
 not durable storage or atomic receipt implementation. The common crate imports no consumer schema.
 
 ```sh
-cargo +1.100.0 build -p buffered-writes --features lambda \
+cargo +1.101.0 build -p buffered-writes --features lambda \
   --example lambda-extension --example lambda-runtime
 BUFFERED_WRITES_LAMBDA_EXTENSION_EXAMPLE="$CARGO_TARGET_DIR/debug/examples/lambda-extension" \
 BUFFERED_WRITES_LAMBDA_RUNTIME_EXAMPLE="$CARGO_TARGET_DIR/debug/examples/lambda-runtime" \
-  cargo +1.100.0 test -p buffered-writes --features lambda --test lambda_process -- --ignored
+  cargo +1.101.0 test -p buffered-writes --features lambda --test lambda_process -- --ignored
 ```
 
 Set `CARGO_TARGET_DIR` to the repository-approved target slot before these commands. Both binaries
@@ -170,7 +170,7 @@ request ID. They do not prove AWS's notification delivery or the behavior of a d
 For ARM64 `provided.al2023`, the linked target is `aarch64-unknown-linux-gnu.2.34`:
 
 ```sh
-cargo +1.100.0 zigbuild -p buffered-writes --features lambda \
+cargo +1.101.0 zigbuild -p buffered-writes --features lambda \
   --example lambda-extension --example lambda-runtime \
   --target aarch64-unknown-linux-gnu.2.34
 ```
@@ -211,7 +211,7 @@ BUFFERED_WRITES_LAMBDA_REGION=eu-central-1 \
 BUFFERED_WRITES_LAMBDA_ZIP="$PWD/run-artifacts/buffered-writes/lambda-package/lambda-function-arm64.zip" \
 BUFFERED_WRITES_LAMBDA_LAYER_ZIP="$PWD/run-artifacts/buffered-writes/lambda-package/lambda-layer-arm64.zip" \
 BUFFERED_WRITES_LAMBDA_RECEIPT_DIR="$PWD/run-artifacts/buffered-writes/lambda-live" \
-  cargo +1.100.0 test -p buffered-writes --features lambda --test lambda_native \
+  cargo +1.101.0 test -p buffered-writes --features lambda --test lambda_native \
     -- --ignored --test-threads=1
 ```
 

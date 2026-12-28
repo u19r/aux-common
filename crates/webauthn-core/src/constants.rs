@@ -1,12 +1,42 @@
+/// Budgets one CBOR item must fit before it is decoded.
+#[derive(Clone, Copy)]
+pub(crate) struct CborLimits {
+    pub(crate) bytes: usize,
+    /// Nested arrays and maps.
+    pub(crate) depth: usize,
+    /// Values, counting map keys and containers.
+    pub(crate) items: usize,
+}
+
+pub(crate) const ATTESTATION_OBJECT_LIMITS: CborLimits = CborLimits {
+    bytes: 32 * 1024,
+    depth: 16,
+    items: 256,
+};
+pub(crate) const COSE_KEY_LIMITS: CborLimits = CborLimits {
+    bytes: MAX_COSE_KEY_BYTES,
+    depth: 16,
+    items: 256,
+};
+/// No extension is requested, so only the short outputs that browsers and
+/// keys add by themselves arrive. CTAP 2.1 section 8 allows four levels.
+pub(crate) const EXTENSION_DATA_LIMITS: CborLimits = CborLimits {
+    bytes: 1024,
+    depth: 4,
+    items: 64,
+};
+
 pub(crate) const MIN_CHALLENGE_BYTES: usize = 16;
 pub(crate) const MAX_CHALLENGE_BYTES: usize = 128;
 pub(crate) const MAX_AUTHENTICATOR_DATA_BYTES: usize = 16 * 1024;
-pub(crate) const MAX_SIGNATURE_BYTES: usize = 256;
+/// An RS256 signature is as long as its modulus, at most 4096 bits.
+pub(crate) const MAX_SIGNATURE_BYTES: usize = 512;
+/// RS256 moduli below 2048 bits are refused (NIST SP 800-131A); above 4096
+/// bits the key no longer fits a bounded COSE_Key.
+pub(crate) const MIN_RSA_MODULUS_BITS: usize = 2048;
+pub(crate) const MAX_RSA_MODULUS_BITS: usize = 4096;
 pub(crate) const MAX_CREDENTIAL_ID_BYTES: usize = 1023;
-pub(crate) const MAX_ATTESTATION_OBJECT_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_COSE_KEY_BYTES: usize = 1024;
-pub(crate) const MAX_CBOR_DEPTH: usize = 16;
-pub(crate) const MAX_CBOR_ITEMS: usize = 256;
 pub(crate) const MAX_CLIENT_DATA_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_USER_HANDLE_BYTES: usize = 64;
 

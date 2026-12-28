@@ -1,1 +1,1 @@
-pub(super) const TRANSACTION_BINDING_VERSION: u8 = 3;
+pub(super) const TRANSACTION_BINDING_VERSION: u8 = 1;

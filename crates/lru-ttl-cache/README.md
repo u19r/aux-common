@@ -20,6 +20,8 @@ The crate supports both plain TTL cache usage and fetching cache usage that can 
 - Fetching mode must store only successful fetch values and clear entries when fetch returns `None`.
 - Cache stats must reflect hits/misses/refresh outcomes accurately.
 - Fetching cache must never panic on fetch errors; errors should flow through result paths.
+- Concurrent misses of one key share one fetch. When the caller that runs it is dropped, a waiting caller takes over. After eight dropped callers in a row, a waiter gets `LoadUnavailable::Cancelled`.
+- An entry removed or replaced during a fetch cancels that fetch for every caller that shares it.
 
 ## Workflows
 

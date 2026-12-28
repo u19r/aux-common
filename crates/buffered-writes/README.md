@@ -151,8 +151,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Sealed envelopes expose read-only accessors. Construction and deserialization reject invalid membership, versions, UUIDs, and digests.
-The digest format is `aux-buffered-writes/batch/v2`; the disk journal version is 8.
-Earlier experimental envelopes and journals are rejected. No compatibility reader is maintained for these pre-production formats.
+The digest format is `aux-buffered-writes/batch/v1`; the disk journal version is 1.
+Other envelope and journal versions are rejected.
 
 Memory is the default retention provider. Disk and Valkey require their Cargo features and explicit resource configuration.
 Memory can lose accepted writes on process termination. Local disk can lose writes when its host or ephemeral volume disappears.
@@ -166,7 +166,7 @@ to reconcile them. A typed `AdmissionReceipt` binds operation ID, scope, codec v
 content. An ID/status lookup with a different fingerprint cannot clear unknown ownership. The same
 fingerprint is required before synchronous acknowledgement. Advanced buffer providers compute it
 with `AdmittedRecord::admission_fingerprint()` and retain it with their receipt.
-Remote state and metadata use format v5; prior formats are rejected without rewriting them.
+Remote state and metadata use format v1; other formats are rejected without rewriting them.
 `unresolved_admissions` lists dispatched identities whose outcomes remain unresolved.
 These local admission records are volatile; durable provider recovery owns accepted work after a process loss.
 A `FlushReport` can contain `buffer_error` independently of a sink error.
@@ -191,7 +191,7 @@ Writers and replay workers of one namespace share an `EnvelopeKey` of at least 3
 Each queued batch carries an HMAC-SHA256 tag over its digest; the digest alone detects corruption
 only. Replay quarantines envelopes it cannot authenticate and requires a quarantine target.
 The queue adapter must preserve the versioned JSON quarantine record before removing the source
-message. Format v2 contains `version`, `reason`, `envelope_bytes`, `envelope_sha256`,
+message. Format v1 contains `version`, `reason`, `envelope_bytes`, `envelope_sha256`,
 `envelope_base64`, `truncated`, and `completed_operation_ids`. The record fits the queue body limit;
 when the whole envelope does not fit, `envelope_base64` holds a prefix and `truncated` is true. Permanent partial replay preserves known progress without rewriting the
 sealed batch or claiming rollback. `ReplayReport::partial_operations_completed` and `PartialProgress`
@@ -307,7 +307,7 @@ stop until the operator resolves it. Reopening does not append duplicate quarant
 ordinary writes compact automatically when journal capacity requires it. `has_interior_corruption()`
 is a redacted inspection fact for operator recovery decisions.
 
-Valkey uses state/metadata format v6 with a shared UUID revision. One atomic protocol checks
+Valkey uses state/metadata format v1 with a shared UUID revision. One atomic protocol checks
 noeviction, persistent key TTLs, bounded value lengths and matching revisions on every operation.
 Commit also compares exact old bytes and verifies server-time lease expiry immediately before one
 MSET. Metadata-only inspection checks the revision prefix without returning retained payloads.

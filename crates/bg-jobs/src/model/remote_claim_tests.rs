@@ -64,3 +64,29 @@ fn given_untrusted_remote_claims_when_decoding_then_invalid_authority_and_versio
     assert_ne!(changed, current);
     assert!(!changed.is_replacement_of(&current));
 }
+
+#[test]
+fn given_owner_effect_claims_when_fences_repeat_or_advance_then_replays_match_and_newer_revisions_replace()
+ {
+    let namespace = crate::Namespace::try_new(b"metrics").unwrap();
+    let job = JobId::from([7; 16]);
+    let first = std::num::NonZeroU64::new(3).unwrap();
+    let second = std::num::NonZeroU64::new(4).unwrap();
+    let replayed = RemoteJobClaim::for_owner_effect(namespace.clone(), job, first);
+    let original = RemoteJobClaim::for_owner_effect(namespace.clone(), job, first);
+    let newer = RemoteJobClaim::for_owner_effect(namespace.clone(), job, second);
+    assert_eq!(replayed, original);
+    assert!(newer.is_replacement_of(&original));
+    assert!(!original.is_replacement_of(&newer));
+    assert_ne!(newer, original);
+    let mut original_identity = b"chunk".to_vec();
+    let mut newer_identity = original_identity.clone();
+    original.bind_request_identity(&mut original_identity);
+    newer.bind_request_identity(&mut newer_identity);
+    assert_eq!(original_identity, newer_identity);
+    let other = RemoteJobClaim::for_owner_effect(namespace, JobId::from([8; 16]), first);
+    assert!(!other.is_replacement_of(&original));
+    let decoded: RemoteJobClaim =
+        serde_json::from_value(serde_json::to_value(&newer).unwrap()).unwrap();
+    assert_eq!(decoded, newer);
+}

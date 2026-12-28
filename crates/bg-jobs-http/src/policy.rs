@@ -51,6 +51,14 @@ impl TryFrom<&str> for HttpPolicyId {
     type Error = ValidationError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl std::str::FromStr for HttpPolicyId {
+    type Err = ValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::try_new(value)
     }
 }

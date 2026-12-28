@@ -69,17 +69,17 @@ impl MeteringMetricsObserver {
 
     fn record_duration(&self, phase: &'static str, duration: Duration) {
         self.facade.record_histogram(
-            HistogramMetric::BufferedMeteringDurationSeconds,
+            HistogramMetric::BufferedMeteringDurationMs,
             &[MetricLabel::new("phase", phase)],
-            duration.as_secs_f64(),
+            duration.as_secs_f64() * 1000.0,
         );
     }
 
     fn record_age(&self, phase: &'static str, age: Duration) {
         self.facade.record_histogram(
-            HistogramMetric::BufferedMeteringBatchAgeSeconds,
+            HistogramMetric::BufferedMeteringBatchAgeMs,
             &[MetricLabel::new("phase", phase)],
-            age.as_secs_f64(),
+            age.as_secs_f64() * 1000.0,
         );
     }
 

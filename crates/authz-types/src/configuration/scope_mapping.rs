@@ -5,29 +5,37 @@
 //! strings may expand hierarchically using `includes`.
 
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 /// Maps a scope string to permission identifiers and optional child scopes.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[schema(example = json!({
-    "scope": "doc:read",
-    "permissions": ["doc:read"],
-    "includes": ["doc:list"]
-}))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(example = json!({
+        "scope": "doc:read",
+        "permissions": ["doc:read"],
+        "includes": ["doc:list"]
+    })))]
 pub struct ScopeMappingEntry {
     /// The scope string (e.g., "repo:read", "admin:org").
-    /// Must match a permission id in the configuration.
-    #[schema(min_length = 1, max_length = 128, example = "repo:read")]
+    /// Uses OAuth scope-token syntax and is independent of permission IDs.
+    #[cfg_attr(
+        feature = "openapi",
+        schema(
+            min_length = 1,
+            max_length = 128,
+            pattern = r"^[\x21\x23-\x5B\x5D-\x7E]+$",
+            example = "repo:read"
+        )
+    )]
     pub scope: String,
 
     /// Permission identifiers this scope allows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schema(max_items = 500, example = json!(["repo:read"]))]
+    #[cfg_attr(feature = "openapi", schema(max_items = 500, example = json!(["repo:read"])))]
     pub permissions: Vec<String>,
 
     /// Additional scope strings this scope expands to (hierarchical scopes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schema(max_items = 200, example = json!(["repo:read", "repo:triage"]))]
+    #[cfg_attr(feature = "openapi", schema(max_items = 200, example = json!(["repo:read", "repo:triage"])))]
     pub includes: Vec<String>,
 }
 

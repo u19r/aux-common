@@ -135,6 +135,7 @@ fn record_for(total_length: u32, digest: [u8; 32], chunk_keys: Vec<StoreKey>) ->
         retention_deadline: Timestamp::from_millis(1),
         deduplication: None,
         revision: 1,
+        restarts: 0,
     }
 }
 

@@ -637,10 +637,8 @@ async fn given_long_seed_timeout_when_short_drive_loses_publication_then_restart
     };
     let runtime = build(98, catalog.clone());
     runtime.ensure_seeds().await.unwrap();
-    assert!(matches!(
-        runtime.drive_once().await,
-        Err(JobSystemError::ClaimPublicationUnacknowledged)
-    ));
+    let interrupted = runtime.drive_once().await.expect("the drive goes on");
+    assert_eq!(interrupted.counts.failed, 1);
     let bg_jobs::LifecycleObservation::Current { record, .. } =
         runtime.observe_lifecycle(id).await.unwrap()
     else {

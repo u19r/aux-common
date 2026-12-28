@@ -27,7 +27,7 @@ impl CommonCacheTtl {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CommonCacheTtlOverrides {
     pub enable_background_refresh: bool,
     pub short: Option<Duration>,

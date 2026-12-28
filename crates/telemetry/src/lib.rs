@@ -3,6 +3,7 @@
 
 mod config;
 mod constants;
+mod http_metrics;
 mod request_cost_collection;
 #[cfg(test)]
 mod request_cost_collection_tests;
@@ -31,7 +32,7 @@ pub use telemetry_impl::{
 };
 pub use trace_context::{SpanId, TraceContext, TraceFlags, TraceId};
 pub use trace_layer::{
-    RequestTraceLayer, SlowOperationLogState, request_operation_scope, request_trace_layer,
+    RequestOperationLayer, RequestTraceLayer, SlowOperationLogState, request_trace_layer,
     slow_operation_log,
 };
 pub use wide_log::{WideLogInitError, WideLogLayer, WideLogSink};

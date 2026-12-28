@@ -1,5 +1,5 @@
-use super::parse_cose_key;
-use crate::{WebAuthnError, assertion::cose_key};
+use super::{decode_bounded_cbor, parse_cose_key};
+use crate::{WebAuthnError, assertion::cose_key, constants::EXTENSION_DATA_LIMITS};
 
 #[test]
 fn given_trailing_cbor_when_parsing_cose_then_reject() {
@@ -216,23 +216,84 @@ fn given_noncanonical_cose_member_order_when_parsing_then_reject() {
 }
 
 #[test]
-fn given_ctap_major_type_order_when_validating_map_then_accept_and_reject_inverse() {
-    use ciborium::value::Value;
+fn given_ctap_canonical_form_when_decoding_then_accept() {
+    for (case, encoded) in [
+        (
+            "major type before key length",
+            &b"\xa2\x18\x18\xf6\x60\xf6"[..],
+        ),
+        ("key length before key bytes", b"\xa2\x61b\0\x62aa\0"),
+        ("byte string before text as a key", b"\xa2\x41b\0\x61a\0"),
+        ("null, true and false", b"\x83\xf6\xf5\xf4"),
+        ("maps in an array", b"\x82\xa1\0\0\xa1\0\0"),
+        // CTAP 2.1 section 8 does not change the width of a float.
+        ("64-bit float", b"\xfb\x3f\xf0\0\0\0\0\0\0"),
+        ("32-bit float", b"\xfa\x3f\x80\0\0"),
+        ("16-bit float", b"\xf9\x3c\0"),
+        ("smallest one-byte argument", b"\x18\x18"),
+        ("smallest two-byte argument", b"\x19\x01\0"),
+        ("smallest four-byte argument", b"\x1a\0\x01\0\0"),
+        ("smallest eight-byte argument", b"\x1b\0\0\0\x01\0\0\0\0"),
+    ] {
+        assert!(
+            decode_bounded_cbor(encoded, EXTENSION_DATA_LIMITS).is_ok(),
+            "{case}"
+        );
+    }
+}
 
-    let canonical = vec![
-        (Value::Integer(24_i64.into()), Value::Null),
-        (Value::Text(String::new()), Value::Null),
-    ];
-    assert!(super::validate_canonical_map_order(&canonical).is_ok());
+#[test]
+fn given_non_canonical_form_at_any_level_when_decoding_then_reject() {
+    for (case, encoded) in [
+        ("major type out of order", &b"\xa2\x60\xf6\x18\x18\xf6"[..]),
+        ("key length out of order", b"\xa2\x62aa\0\x61b\0"),
+        ("key bytes out of order", b"\xa2\x61b\0\x61a\0"),
+        ("duplicate in a map value", b"\xa1\0\xa2\x01\0\x01\0"),
+        ("duplicate in an array", b"\x81\xa2\x01\0\x01\0"),
+        ("tag", b"\xc1\0"),
+        ("tag in a map value", b"\xa1\0\xc1\0"),
+        ("wide one-byte argument", b"\x18\x17"),
+        ("wide two-byte argument", b"\x19\0\xff"),
+        ("wide four-byte argument", b"\x1a\0\0\xff\xff"),
+        ("wide eight-byte argument", b"\x1b\0\0\0\0\xff\xff\xff\xff"),
+        ("wide negative integer", b"\x38\0"),
+        ("wide text length", b"\x78\x01a"),
+        ("wide array length", b"\x98\x01\0"),
+        ("indefinite array", b"\x9f\xff"),
+        ("undefined", b"\xf7"),
+        ("undefined in a map value", b"\xa1\0\xf7"),
+        ("two-byte simple value below 32", b"\xf8\x15"),
+    ] {
+        assert_eq!(
+            decode_bounded_cbor(encoded, EXTENSION_DATA_LIMITS),
+            Err(WebAuthnError::Malformed),
+            "{case}"
+        );
+    }
+}
 
-    let noncanonical = vec![
-        (Value::Text(String::new()), Value::Null),
-        (Value::Integer(24_i64.into()), Value::Null),
-    ];
-    assert!(matches!(
-        super::validate_canonical_map_order(&noncanonical),
-        Err(WebAuthnError::Malformed)
-    ));
+/// `ciborium` decodes the first two as maps with two equal keys.
+#[test]
+fn given_a_map_key_that_is_not_an_integer_or_string_when_decoding_then_reject() {
+    for (case, encoded) in [
+        ("null and undefined", &b"\xa1\x61\x78\xa2\xf6\0\xf7\0"[..]),
+        (
+            "one float in two widths",
+            b"\xa1\x61\x78\xa2\xf9\x3c\0\0\xfb\x3f\xf0\0\0\0\0\0\0\0",
+        ),
+        ("float", b"\xa1\xf9\x3c\0\0"),
+        ("null", b"\xa1\xf6\0"),
+        ("boolean", b"\xa1\xf5\0"),
+        ("array", b"\xa1\x80\0"),
+        ("map", b"\xa1\xa0\0"),
+        ("map in an array", b"\x81\xa1\xa0\0"),
+    ] {
+        assert_eq!(
+            decode_bounded_cbor(encoded, EXTENSION_DATA_LIMITS),
+            Err(WebAuthnError::Malformed),
+            "{case}"
+        );
+    }
 }
 
 #[test]
@@ -309,8 +370,7 @@ fn given_mutated_cose_key_when_parsing_then_key_confusion_oracle_holds() {
         match parse_cose_key(&candidate) {
             Err(_) => {}
             Ok(key) => {
-                assert_eq!(key.algorithm, -7);
-                assert_eq!(key.curve, 1);
+                assert_eq!(key.algorithm(), crate::CoseAlgorithm::Es256);
                 assert_ne!(key, seed_key, "distinct bytes decoded to the seed key");
             }
         }

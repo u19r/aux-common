@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{HashMap, HashSet},
     hash::Hash,
@@ -8,6 +9,7 @@ use std::{
     },
 };
 
+use compact_str::CompactString;
 use metrics::{Key, Label, Level, Metadata, with_recorder};
 
 #[cfg(feature = "request-cost")]
@@ -25,13 +27,13 @@ static REGISTERED_KEYS: OnceLock<Mutex<HashSet<Key>>> = OnceLock::new();
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MetricLabel {
     key: &'static str,
-    value: String,
+    value: CompactString,
     valid: bool,
 }
 
 impl MetricLabel {
     #[must_use]
-    pub fn new(key: &'static str, value: impl Into<String>) -> Self {
+    pub fn new(key: &'static str, value: impl Into<CompactString>) -> Self {
         let value = value.into();
         let valid = value.len() <= MAX_METRIC_LABEL_VALUE_BYTES;
         Self {
@@ -39,7 +41,7 @@ impl MetricLabel {
             value: if valid {
                 value
             } else {
-                INVALID_METRIC_LABEL_VALUE.to_owned()
+                INVALID_METRIC_LABEL_VALUE.into()
             },
             valid,
         }
@@ -55,12 +57,14 @@ impl MetricLabel {
         self.value.as_str()
     }
 
-    pub(crate) fn is_valid(&self) -> bool {
+    /// False when a value exceeded the label limit and was replaced.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
         self.valid
     }
 
     fn to_metrics_label(&self) -> Label {
-        Label::new(self.key, self.value.clone())
+        Label::new(self.key, self.value.as_str().to_owned())
     }
 }
 
@@ -115,30 +119,12 @@ pub struct MetricsCrateFacadeCacheSnapshot {
     pub histograms: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct CounterCacheKey {
-    metric: CounterMetric,
-    labels: Vec<MetricLabel>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct GaugeCacheKey {
-    metric: GaugeMetric,
-    labels: Vec<MetricLabel>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct HistogramCacheKey {
-    metric: HistogramMetric,
-    labels: Vec<MetricLabel>,
-}
-
 thread_local! {
-    static COUNTER_HANDLES: RefCell<BoundedHandleCache<CounterCacheKey, metrics::Counter>> =
+    static COUNTER_HANDLES: RefCell<BoundedHandleCache<CounterMetric, metrics::Counter>> =
         RefCell::new(BoundedHandleCache::default());
-    static GAUGE_HANDLES: RefCell<BoundedHandleCache<GaugeCacheKey, metrics::Gauge>> =
+    static GAUGE_HANDLES: RefCell<BoundedHandleCache<GaugeMetric, metrics::Gauge>> =
         RefCell::new(BoundedHandleCache::default());
-    static HISTOGRAM_HANDLES: RefCell<BoundedHandleCache<HistogramCacheKey, metrics::Histogram>> =
+    static HISTOGRAM_HANDLES: RefCell<BoundedHandleCache<HistogramMetric, metrics::Histogram>> =
         RefCell::new(BoundedHandleCache::default());
 }
 
@@ -146,11 +132,11 @@ static COUNTER_HANDLE_CACHE_INSERTS: AtomicUsize = AtomicUsize::new(0);
 static GAUGE_HANDLE_CACHE_INSERTS: AtomicUsize = AtomicUsize::new(0);
 static HISTOGRAM_HANDLE_CACHE_INSERTS: AtomicUsize = AtomicUsize::new(0);
 
-struct BoundedHandleCache<K, H> {
-    entries: HashMap<K, H>,
+struct BoundedHandleCache<M, H> {
+    entries: HashMap<(M, Cow<'static, [MetricLabel]>), H>,
 }
 
-impl<K, H> Default for BoundedHandleCache<K, H> {
+impl<M, H> Default for BoundedHandleCache<M, H> {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
@@ -158,21 +144,20 @@ impl<K, H> Default for BoundedHandleCache<K, H> {
     }
 }
 
-impl<K, H> BoundedHandleCache<K, H>
+impl<M, H> BoundedHandleCache<M, H>
 where
-    K: Clone + Eq + Hash,
+    M: Eq + Hash,
     H: Clone,
 {
-    fn get(&self, key: &K) -> Option<H> {
-        self.entries.get(key).cloned()
+    fn get(&self, metric: M, labels: &[MetricLabel]) -> Option<H> {
+        // Only a miss needs a label list that outlives the caller.
+        self.entries.get(&(metric, Cow::Borrowed(labels))).cloned()
     }
 
-    fn insert(&mut self, key: K, handle: H) {
-        if self.entries.len() >= MAX_HANDLE_CACHE_ENTRIES
-            && !self.entries.contains_key(&key)
-            && let Some(evicted_key) = self.entries.keys().next().cloned()
-        {
-            self.entries.remove(&evicted_key);
+    fn insert(&mut self, metric: M, labels: &[MetricLabel], handle: H) {
+        let key = (metric, Cow::Owned(labels.to_vec()));
+        if self.entries.len() >= MAX_HANDLE_CACHE_ENTRIES && !self.entries.contains_key(&key) {
+            let _ = self.entries.extract_if(|_, _| true).next();
         }
         self.entries.insert(key, handle);
     }
@@ -225,14 +210,11 @@ pub(crate) fn reset_registered_metric_keys() {
 
 #[cfg(test)]
 pub(crate) fn registered_metric_key_count() -> usize {
-    REGISTERED_KEYS.get().map_or_else(
-        || 0,
-        |keys| {
-            keys.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .len()
-        },
-    )
+    REGISTERED_KEYS.get().map_or(0, |keys| {
+        keys.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    })
 }
 
 #[cfg(test)]
@@ -246,48 +228,37 @@ pub(crate) fn allow_test_metric_key(label_value: String) -> bool {
 
 impl MetricsCrateFacade {
     fn counter_handle(metric: CounterMetric, labels: &[MetricLabel]) -> metrics::Counter {
-        let key = CounterCacheKey {
-            metric,
-            labels: labels.to_vec(),
-        };
-        if let Some(handle) = COUNTER_HANDLES.with(|handles| handles.borrow().get(&key)) {
+        if let Some(handle) = COUNTER_HANDLES.with(|handles| handles.borrow().get(metric, labels)) {
             return handle;
         }
         let handle = register_counter_handle(metric, labels);
         COUNTER_HANDLES.with(|handles| {
-            handles.borrow_mut().insert(key, handle.clone());
+            handles.borrow_mut().insert(metric, labels, handle.clone());
             COUNTER_HANDLE_CACHE_INSERTS.fetch_add(1, Ordering::Relaxed);
         });
         handle
     }
 
     fn gauge_handle(metric: GaugeMetric, labels: &[MetricLabel]) -> metrics::Gauge {
-        let key = GaugeCacheKey {
-            metric,
-            labels: labels.to_vec(),
-        };
-        if let Some(handle) = GAUGE_HANDLES.with(|handles| handles.borrow().get(&key)) {
+        if let Some(handle) = GAUGE_HANDLES.with(|handles| handles.borrow().get(metric, labels)) {
             return handle;
         }
         let handle = register_gauge_handle(metric, labels);
         GAUGE_HANDLES.with(|handles| {
-            handles.borrow_mut().insert(key, handle.clone());
+            handles.borrow_mut().insert(metric, labels, handle.clone());
             GAUGE_HANDLE_CACHE_INSERTS.fetch_add(1, Ordering::Relaxed);
         });
         handle
     }
 
     fn histogram_handle(metric: HistogramMetric, labels: &[MetricLabel]) -> metrics::Histogram {
-        let key = HistogramCacheKey {
-            metric,
-            labels: labels.to_vec(),
-        };
-        if let Some(handle) = HISTOGRAM_HANDLES.with(|handles| handles.borrow().get(&key)) {
+        if let Some(handle) = HISTOGRAM_HANDLES.with(|handles| handles.borrow().get(metric, labels))
+        {
             return handle;
         }
         let handle = register_histogram_handle(metric, labels);
         HISTOGRAM_HANDLES.with(|handles| {
-            handles.borrow_mut().insert(key, handle.clone());
+            handles.borrow_mut().insert(metric, labels, handle.clone());
             HISTOGRAM_HANDLE_CACHE_INSERTS.fetch_add(1, Ordering::Relaxed);
         });
         handle

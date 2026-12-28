@@ -167,7 +167,7 @@ fn given_wrong_issuer_when_validating_claim_refs_then_rejects_mismatch() {
 #[test]
 fn given_invalid_audience_when_audience_is_not_required_then_rejects_claim_refs() {
     // Given a zero-copy view with an empty multi-audience value.
-    let refs = claim_refs(ISSUER, Some(AudienceRef::Multiple(Vec::new())));
+    let refs = claim_refs(ISSUER, Some(AudienceRef::Multiple(&[])));
 
     // When a policy that makes audience optional validates the view.
     let result = claims_policy(&no_audience_policy()).validate_registered_refs(&refs);

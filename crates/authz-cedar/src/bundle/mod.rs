@@ -1,20 +1,15 @@
 mod bundle_compiler;
-mod constants;
 mod slices;
 mod validation;
 
-pub use bundle_compiler::{CompiledBundle, compile_policy_bundle, configuration_fingerprint};
-#[cfg(test)]
-pub(crate) use constants::GENERATED_POLICY_MAX_DEREF_LEVEL;
-pub use constants::{
-    BUNDLE_MANIFEST_MAX_BYTES, BUNDLE_POLICY_MAX_BYTES, BUNDLE_SCHEMA_MAX_BYTES, MAX_POLICY_SLICES,
-    MAX_SCHEMA_SLICES, SLICE_SOFT_MAX_BYTES,
+pub(crate) use bundle_compiler::compile_policy_bundle_with_policy_sets;
+pub use bundle_compiler::{
+    CompiledBundle, compile_policy_bundle, compile_policy_sets, configuration_fingerprint,
 };
-pub(crate) use slices::sha256_hex;
-pub use slices::{BundleManifest, PolicySlice, SchemaSlice, SliceMeta, enforce_size};
-pub(crate) use validation::validate_compiled_slices;
-#[cfg(test)]
-pub(crate) use validation::validate_policy_set;
+pub use slices::{BundleManifest, PolicySlice, SchemaSlice, SliceMeta};
+pub(crate) use slices::{enforce_size, sha256_hex};
+pub use validation::validate_bundle_integrity;
+pub(crate) use validation::{bundle_integrity_error, check_bundle_limits, validate_policy_set};
 
 #[cfg(test)]
 mod bundle_compiler_tests;
@@ -22,4 +17,6 @@ mod bundle_compiler_tests;
 mod test_support;
 
 #[cfg(test)]
-pub(crate) use test_support::permanent_assignment_policy;
+pub(crate) use test_support::{
+    document_action, document_model, document_permission, permanent_assignment_policy, role,
+};

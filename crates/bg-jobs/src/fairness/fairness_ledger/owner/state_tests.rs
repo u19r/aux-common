@@ -272,15 +272,15 @@ fn skip_metadata(reader: &mut Reader<'_>) {
 }
 
 #[test]
-fn given_legacy_fair_owner_versions_when_decoded_then_they_are_rejected() {
+fn given_unknown_fair_owner_versions_when_decoded_then_they_are_rejected() {
     let current = owner_bytes();
 
-    for version in 1..current[3] {
-        let mut previous = current.clone();
-        previous[3] = version;
+    for version in [0, current[3] + 1, u8::MAX] {
+        let mut unknown = current.clone();
+        unknown[3] = version;
         assert!(
             matches!(
-                FairDispatchOwner::decode(&previous),
+                FairDispatchOwner::decode(&unknown),
                 Err(StoreDataError::Malformed("fair owner version"))
             ),
             "version {version} must not be accepted"
