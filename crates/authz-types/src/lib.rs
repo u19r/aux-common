@@ -63,6 +63,6 @@ pub use identity::{
     AccessProfileSessionReference, AccessProfileSessionReferenceError, FineGrainedScopes,
     GroupMembership, JwtContext, MAX_ACCESS_ASSIGNMENT_DURATION_SECONDS,
     MAX_ACCESS_ASSIGNMENT_EXPLANATION_BYTES, MIN_ACCESS_ASSIGNMENT_DURATION_SECONDS, OrgMembership,
-    ResourceSelection, RoleAssignment, RoleScope, SessionContext, TokenContext, StoredTokenScope, TokenScopeConfig,
-    TokenScopeType, TokenSubjectBinding,
+    ResourceSelection, RoleAssignment, RoleScope, SessionContext, StoredTokenScope, TokenContext,
+    TokenScopeConfig, TokenScopeType, TokenSubjectBinding,
 };

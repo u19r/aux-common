@@ -154,10 +154,18 @@ impl LocalAuthzEvaluator {
         let candidate_roles = self.runtime.role_ids_sorted(&covering.roles);
         let delegated = input.trusted_context.delegated_ceiling();
         let resolved = restrict_permissions(
-            &self.runtime, request, assignments, delegated, covering.permissions, now,
+            &self.runtime,
+            request,
+            assignments,
+            delegated,
+            covering.permissions,
+            now,
         );
         if !resolved.is_valid {
-            let reason = resolved.invalid_reason.as_deref().unwrap_or("Token invalid");
+            let reason = resolved
+                .invalid_reason
+                .as_deref()
+                .unwrap_or("Token invalid");
             let denial = complete_decision(
                 EvaluationResponse::deny_with_reason(reason),
                 &self.runtime,
@@ -166,7 +174,10 @@ impl LocalAuthzEvaluator {
             return Ok(vec![denial; input.actions.len()]);
         }
         let effective_permissions = resolved.permissions;
-        let includes_role_actions = token_ctx.into_iter().chain(delegated).all(|token| token.is_full_access());
+        let includes_role_actions = token_ctx
+            .into_iter()
+            .chain(delegated)
+            .all(|token| token.is_full_access());
         let resource_type = request.resource.resource_type.clone();
         let is_public_read_allowed = is_public_read_allowed(&self.runtime, request, token_ctx, now)
             && delegated.is_none_or(|caller| {
@@ -256,7 +267,11 @@ impl LocalAuthzEvaluator {
             &candidate_roles,
             &enriched.request.subject,
         );
-        let resource_parents: Vec<_> = enriched.resource_parents.into_iter().map(cedar_parent).collect();
+        let resource_parents: Vec<_> = enriched
+            .resource_parents
+            .into_iter()
+            .map(cedar_parent)
+            .collect();
         let prepared = prepare_cedar_frame(
             self.runtime.cedar_uids(),
             enriched.request,
@@ -272,13 +287,12 @@ impl LocalAuthzEvaluator {
                 continue;
             }
             let descriptor = action.descriptor.ok_or(AuthzRuntimeError::Cedar)?;
-            let diagnostic_result =
-                evaluate_cedar_action(
-                    &self.runtime.policy_sets,
-                    &prepared,
-                    &descriptor.cedar_action,
-                )
-                .map_err(AuthzRuntimeError::cedar)?;
+            let diagnostic_result = evaluate_cedar_action(
+                &self.runtime.policy_sets,
+                &prepared,
+                &descriptor.cedar_action,
+            )
+            .map_err(AuthzRuntimeError::cedar)?;
             if !diagnostic_result.evaluation_errors.is_empty() {
                 record_cedar_diagnostics(
                     &resource_type,

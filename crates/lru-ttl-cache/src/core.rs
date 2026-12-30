@@ -84,20 +84,35 @@ where
     }
 
     pub(super) fn insert_ref(&self, key: K, value: V) -> Option<CacheEntry<V>> {
-        self.insert_with_expiration(key, value, self.state.expiration)
+        self.insert_with_expiration(self.lock_inner(), key, value, self.state.expiration)
     }
 
     pub(super) fn insert_with_ttl(&self, key: K, value: V, ttl: Duration) {
-        let _ = self.insert_with_expiration(key, value, CacheExpiration::Ttl(ttl));
+        let _ =
+            self.insert_with_expiration(self.lock_inner(), key, value, CacheExpiration::Ttl(ttl));
+    }
+
+    pub(super) fn insert_if(&self, key: K, value: V, accept: impl FnOnce(&V, &V) -> bool) -> bool {
+        let inner = self.lock_inner();
+        if self.state.disabled
+            || inner
+                .entries
+                .get(&key)
+                .is_some_and(|entry| !accept(entry.value(), &value))
+        {
+            return false;
+        }
+        self.insert_with_expiration(inner, key, value, self.state.expiration)
+            .is_some()
     }
 
     fn insert_with_expiration(
         &self,
+        mut inner: std::sync::MutexGuard<'_, CacheInner<K, V>>,
         key: K,
         value: V,
         expiration: CacheExpiration,
     ) -> Option<CacheEntry<V>> {
-        let mut inner = self.lock_inner();
         inner.invalidate_key(&key);
         if self.state.disabled || matches!(expiration, CacheExpiration::Ttl(ttl) if ttl.is_zero()) {
             if let Some(entry) = inner.remove(&key) {

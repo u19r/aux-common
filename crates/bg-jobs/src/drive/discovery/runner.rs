@@ -121,8 +121,7 @@ fn can_run<S: JobStore>(
     request: &DriveRequest,
     record: &crate::model::JobRecordV1,
 ) -> bool {
-    let fits =
-        record.payload.total_length as usize <= request.max_payload_bytes_in_flight().get();
+    let fits = record.payload.total_length as usize <= request.max_payload_bytes_in_flight().get();
     if !fits {
         system.observe(crate::observer::JobEvent::CapacityLimited {
             resource: crate::observer::CapacityResource::PayloadBytes,

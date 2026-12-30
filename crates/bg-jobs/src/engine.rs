@@ -522,9 +522,10 @@ impl<S: JobStore> JobSystem<S> {
     /// to unpack handler registrations or seed values to initialize a system.
     /// A seed that a newer catalog dropped or changed is left to the newer
     /// hosts and reported as already present. A dead-lettered controller gets
-    /// one new execution, after a pause that grows with each death since it last
-    /// succeeded; the drives do the same while the host runs. Seeds are confirmed sequentially and the first
-    /// unresolved or failed seed stops initialization. Callers must wait for success before driving
+    /// one new execution, after a pause that grows with each death since it
+    /// last succeeded; the drives do the same while the host runs. Seeds are
+    /// confirmed sequentially and the first unresolved or failed seed stops
+    /// initialization. Callers must wait for success before driving
     /// work from this system.
     pub async fn ensure_seeds(
         &self,

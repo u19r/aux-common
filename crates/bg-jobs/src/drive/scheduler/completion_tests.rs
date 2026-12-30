@@ -244,8 +244,7 @@ impl JobHandler for CompletionFailureHandler {
 }
 
 #[test]
-fn given_one_completion_failure_when_others_run_or_wait_then_the_drive_settles_all_of_them()
- {
+fn given_one_completion_failure_when_others_run_or_wait_then_the_drive_settles_all_of_them() {
     for fail_first in [true, false] {
         assert_completion_error_settles_active_handler(fail_first);
     }

@@ -13,6 +13,7 @@ mod constants;
 mod core;
 mod error;
 mod fetch;
+mod observed;
 mod shared_load;
 mod singleflight;
 mod template;
@@ -24,6 +25,7 @@ pub use common_ttls::{CommonCacheTtl, CommonCacheTtlOverrides};
 pub use config::{CacheConfig, FetchingCacheConfig};
 pub use error::{LoadUnavailable, SharedCause};
 pub use fetch::{FetchFn, FetchFuture, arc_fetch_fn};
+pub use observed::{Observed, SinceError};
 pub use shared_load::{SharedLoad, SharedLoadError, SharedLoadStats};
 pub use singleflight::{KeyedSingleflight, KeyedSingleflightGuard};
 pub use template::CacheTemplate;
@@ -74,3 +76,6 @@ pub use refresh_priority::RefreshPriority;
 
 #[cfg(test)]
 mod cache_loader_tests;
+
+#[cfg(test)]
+mod observed_tests;

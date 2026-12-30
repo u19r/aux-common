@@ -84,10 +84,7 @@ impl<S: JobStore> JobRuntime<S> {
         }
     }
 
-    fn settle_drive(
-        &self,
-        ended: Result<(Id, DriveEnd<S::Error>), JoinError>,
-    ) -> (Id, Duration) {
+    fn settle_drive(&self, ended: Result<(Id, DriveEnd<S::Error>), JoinError>) -> (Id, Duration) {
         let (id, end) = match ended {
             Ok(ended) => ended,
             Err(error) => {

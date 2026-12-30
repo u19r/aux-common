@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Deserializer, de::Error as _};
 
 use super::{
-    FineGrainedScopes, ResourceSelection, TokenScopeConfig, TokenScopeType,
-    MAX_SCOPE_KEY_BYTES, MAX_SCOPE_MAP_ENTRIES, MAX_SCOPE_STRINGS, MAX_SCOPE_TEXT_BYTES,
-    MAX_SCOPE_VALUES, MAX_SELECTED_RESOURCES, validate_fine_grained,
+    FineGrainedScopes, MAX_SCOPE_KEY_BYTES, MAX_SCOPE_MAP_ENTRIES, MAX_SCOPE_STRINGS,
+    MAX_SCOPE_TEXT_BYTES, MAX_SCOPE_VALUES, MAX_SELECTED_RESOURCES, ResourceSelection,
+    TokenScopeConfig, TokenScopeType, validate_fine_grained,
 };
 
 /// Storage always writes the scope type. Never infer full access from an

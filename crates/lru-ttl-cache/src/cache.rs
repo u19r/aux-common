@@ -3,7 +3,7 @@ use std::{borrow::Borrow, hash::Hash, ops::Deref, time::Duration};
 use tracing::warn;
 
 use crate::{
-    LoadUnavailable,
+    LoadUnavailable, Observed, SinceError,
     cache_entry::CacheEntry,
     cache_load::LoadIntent,
     cache_loader::CacheLoader,
@@ -164,6 +164,14 @@ where
         self.loader.core.insert(key, value);
     }
 
+    /// Store if absent or if `accept(resident, candidate)` permits replacement.
+    /// The comparison runs under the cache mutex. It must be brief, synchronous
+    /// and must not call the cache. Rejection preserves residence and active
+    /// loads.
+    pub fn insert_if(&self, key: K, value: V, accept: impl FnOnce(&V, &V) -> bool) -> bool {
+        self.loader.core.insert_if(key, value, accept)
+    }
+
     pub fn insert_with_ttl(&self, key: K, value: V, ttl: Duration) {
         self.loader.core.insert_with_ttl(key, value, ttl);
     }
@@ -303,5 +311,27 @@ where
                 self.loader.core.record_refresh_error();
             }
         }
+    }
+}
+
+impl<K, T, E> FetchingLruTtlCache<K, Observed<T>, E>
+where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    T: Clone + Send + Sync + 'static,
+    E: Clone + From<LoadUnavailable> + Send + Sync + 'static,
+{
+    /// Require a source read started at or after a caller-supplied local
+    /// instant. Only the leader replacing a live entry asks for an extra
+    /// permit. The permit stays held through publication or cancellation. Apply
+    /// the request deadline outside this call. A bare missing result cannot
+    /// prove freshness: loaders caching absence should return
+    /// `Some(Observed<Option<T>>)`.
+    pub async fn get_or_fetch_since<P: Send>(
+        &self,
+        key: &K,
+        minimum: std::time::Instant,
+        admit_refresh: impl FnOnce() -> Result<P, E> + Send,
+    ) -> Result<Observed<T>, SinceError<E>> {
+        self.loader.fetch_since(key, minimum, admit_refresh).await
     }
 }

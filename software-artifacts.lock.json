@@ -2,16 +2,16 @@
   "schema": 1,
   "tools": {
     "mold": {
-      "selection": "3.0.0",
+      "selection": "3.1.0",
       "revision": "",
       "downloads": {
         "x86_64": {
-          "url": "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz",
-          "sha256": "6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189"
+          "url": "https://github.com/rui314/mold/releases/download/v3.1.0/mold-3.1.0-x86_64-linux.tar.gz",
+          "sha256": "9254744b9abdc64614d3a1fdd9b651344f5e41d2519e1a17dc41ff65a37bd76d"
         },
         "aarch64": {
-          "url": "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-aarch64-linux.tar.gz",
-          "sha256": "52c759d3689babaea4c42af2f31062a74ab83e17ffb5a8090232534c67b70577"
+          "url": "https://github.com/rui314/mold/releases/download/v3.1.0/mold-3.1.0-aarch64-linux.tar.gz",
+          "sha256": "0d909d590c4e4bdba49722cf7a6c5afabc1475823d27e5af677eb58bb8f4118e"
         }
       }
     },
@@ -28,13 +28,13 @@
   },
   "images": {
     "rust_builder": {
-      "selection": "docker.io/library/rust:1.100.1-bookworm",
-      "digest": "sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d",
+      "selection": "docker.io/library/rust:1.101.0-bookworm",
+      "digest": "sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19",
       "revision": ""
     },
     "debian_runtime": {
       "selection": "docker.io/library/debian:bookworm-slim",
-      "digest": "sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8",
+      "digest": "sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c",
       "revision": ""
     }
   },

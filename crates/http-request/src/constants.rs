@@ -50,7 +50,8 @@ pub(crate) const SSRF_BLOCKED_FRAGMENT: &str = "fragment_not_allowed";
 pub(crate) const SSRF_BLOCKED_PORT: &str = "disallowed_port";
 pub(crate) const SSRF_BLOCKED_HOST_HEADER: &str = "host_header_override";
 
-/// Networks always excluded by the tenant transport before embedded IPv4 checks.
+/// Networks always excluded by the tenant transport before embedded IPv4
+/// checks.
 pub const RESERVED_IP_RANGES: &[&str] = &[
     "0.0.0.0/8",
     "10.0.0.0/8",

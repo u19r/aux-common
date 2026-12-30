@@ -83,7 +83,10 @@ fn public_id_prefixes_match_rfc4648_at_all_supported_lengths() {
     for len in 1..=reference.len() {
         assert_eq!(
             try_derive_api_key_public_id(b"secret", b"tenant-key", len).expect("prefix"),
-            reference[..len].to_ascii_lowercase()
+            reference
+                .get(..len)
+                .expect("ASCII prefix")
+                .to_ascii_lowercase()
         );
     }
     assert!(try_derive_api_key_public_id(b"secret", b"tenant-key", 53).is_err());

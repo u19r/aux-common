@@ -83,25 +83,55 @@ where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<V, E>>,
     {
-        let outcome = match self.admit_fetch(key)? {
-            LoadRole::Leader(leader) => {
-                let outcome = Arc::new(fetch().await.map_err(Arc::new));
-                leader.channel.send_replace(Some(Arc::clone(&outcome)));
-                outcome
-            }
-            LoadRole::Subscriber {
-                mut channel,
-                permit: _permit,
-            } => loop {
-                if let Some(outcome) = channel.borrow_and_update().as_ref().map(Arc::clone) {
-                    break outcome;
-                }
-                channel
-                    .changed()
-                    .await
-                    .map_err(|_| SharedLoadError::Cancelled)?;
+        match self.admit_fetch(key)? {
+            LoadRole::Leader(leader) => Self::publish(leader, fetch().await),
+            LoadRole::Subscriber { channel, permit } => Self::wait(channel, permit).await,
+        }
+    }
+
+    /// A declined leader drops the channel without broadcasting its private
+    /// admission error. Subscribers then use the usual cancelled-leader path.
+    pub(super) async fn fetch_admitted<D, F, Fut>(
+        &self,
+        key: &K,
+        fetch: F,
+    ) -> Result<Result<V, D>, SharedLoadError<E>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Result<V, E>, D>>,
+    {
+        match self.admit_fetch(key)? {
+            LoadRole::Leader(leader) => match fetch().await {
+                Ok(result) => Self::publish(leader, result).map(Ok),
+                Err(denied) => Ok(Err(denied)),
             },
-        };
+            LoadRole::Subscriber { channel, permit } => Self::wait(channel, permit).await.map(Ok),
+        }
+    }
+
+    fn publish(leader: LoadLeader<K, V, E>, result: Result<V, E>) -> Result<V, SharedLoadError<E>> {
+        let outcome = Arc::new(result.map_err(Arc::new));
+        leader.channel.send_replace(Some(Arc::clone(&outcome)));
+        Self::copy_result(&outcome)
+    }
+
+    async fn wait(
+        mut channel: watch::Receiver<Option<LoadResult<V, E>>>,
+        _permit: OwnedSemaphorePermit,
+    ) -> Result<V, SharedLoadError<E>> {
+        loop {
+            let outcome = channel.borrow_and_update().as_ref().map(Arc::clone);
+            if let Some(result) = outcome {
+                return Self::copy_result(&result);
+            }
+            channel
+                .changed()
+                .await
+                .map_err(|_| SharedLoadError::Cancelled)?;
+        }
+    }
+
+    fn copy_result(outcome: &LoadResult<V, E>) -> Result<V, SharedLoadError<E>> {
         match outcome.as_ref() {
             Ok(value) => Ok(value.clone()),
             Err(error) => Err(SharedLoadError::Source(Arc::clone(error))),

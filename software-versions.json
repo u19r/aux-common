@@ -7,7 +7,7 @@
       "downloads": {}
     },
     "mold": {
-      "version": "3.0.0",
+      "version": "3.1.0",
       "purpose": "Selected release",
       "downloads": {
         "x86_64": {
@@ -52,7 +52,7 @@
   "images": {
     "rust_builder": {
       "repository": "docker.io/library/rust",
-      "tag": "1.100.1-bookworm"
+      "tag": "1.101.0-bookworm"
     },
     "debian_runtime": {
       "repository": "docker.io/library/debian",

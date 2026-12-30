@@ -157,7 +157,8 @@ impl Host {
     fn drive_until_cut(&self) -> DriveReport {
         let mut drive = self.drive(1);
         assert!(poll(&mut drive).is_pending(), "the handler hangs");
-        self.clock.advance(HANDLER_TIMEOUT - Duration::from_millis(50));
+        self.clock
+            .advance(HANDLER_TIMEOUT - Duration::from_millis(50));
         match poll(&mut drive) {
             Poll::Ready(report) => report,
             Poll::Pending => panic!("a hanging handler must be cut before its lease ends"),

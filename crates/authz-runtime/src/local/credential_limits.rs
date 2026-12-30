@@ -6,8 +6,8 @@ use serde_json::Value;
 use super::role_membership::resource_org;
 use crate::{EffectiveRoleAssignment, EvaluationRuntime, PermissionBits, ResolvedPermissionBits};
 
-/// Restrict the same subject by its own key first and the calling service second.
-/// No credential may expand the permissions from the live assignments.
+/// Restrict the same subject by its own key first and the calling service
+/// second. No credential may expand the permissions from the live assignments.
 pub(crate) fn restrict_permissions(
     runtime: &EvaluationRuntime,
     request: &EvaluationRequest,
@@ -18,18 +18,21 @@ pub(crate) fn restrict_permissions(
 ) -> ResolvedPermissionBits {
     let credential = request.token_context.as_ref();
     if let Some(caller) = delegated
-        && (token_is_subject_credential(caller) || !credential.is_some_and(token_is_subject_credential))
+        && (token_is_subject_credential(caller)
+            || !credential.is_some_and(token_is_subject_credential))
     {
         return ResolvedPermissionBits::invalid("token_owner_mismatch");
     }
     let org = token_target_org(request);
     for token in credential.into_iter().chain(delegated) {
-        let resolved = runtime.resolve_token_permissions_for_resource_at(&permissions, token, org, now);
+        let resolved =
+            runtime.resolve_token_permissions_for_resource_at(&permissions, token, org, now);
         if !resolved.is_valid {
             return resolved;
         }
         if token_is_subject_credential(token)
-            && (token.owner_id != request.subject.id || request.subject.subject_type != authz_types::SubjectType::User)
+            && (token.owner_id != request.subject.id
+                || request.subject.subject_type != authz_types::SubjectType::User)
         {
             return ResolvedPermissionBits::invalid("token_owner_mismatch");
         }

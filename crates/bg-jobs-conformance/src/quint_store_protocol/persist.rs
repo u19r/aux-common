@@ -791,6 +791,7 @@ fn initial_core_from_fixture(
         retention_deadline: Timestamp::from_millis(record.expires_at.saturating_mul(1_000)),
         deduplication: None,
         revision: record.revision.max(0) as u64,
+        restarts: 0,
     };
     core.validate().map_err(|error| error.to_string())?;
     Ok(core)
@@ -879,6 +880,7 @@ pub(super) fn new_scheduled_core(input: NewScheduledCoreInput<'_>) -> Result<Job
         retention_deadline: Timestamp::from_millis(expires_at.saturating_mul(1_000)),
         deduplication: None,
         revision: revision.max(0) as u64,
+        restarts: 0,
     };
     core.validate().map_err(|error| error.to_string())?;
     Ok(core)

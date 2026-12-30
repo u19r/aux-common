@@ -68,8 +68,7 @@ fn given_two_hosts_that_saw_the_same_dead_controller_when_both_restart_it_then_o
     let LifecycleObservation::Current {
         operation_id: Some(operation),
         ..
-    } =
-        block_on(second.observe_lifecycle(seed.job_id)).unwrap()
+    } = block_on(second.observe_lifecycle(seed.job_id)).unwrap()
     else {
         panic!("the dead controller is present")
     };

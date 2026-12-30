@@ -24,8 +24,8 @@ use crate::{
 /// and the others go on; its delivery is neither settled nor returned, so the
 /// transport lease decides when it comes again. An execution that reaches the
 /// time limit of its message is dropped, and a call to the queue that does not
-/// return is given up, so neither holds a worker for good. Dropping this future aborts its
-/// owned workers; transport leases retain unfinished deliveries.
+/// return is given up, so neither holds a worker for good. Dropping this future
+/// aborts its owned workers; transport leases retain unfinished deliveries.
 pub struct QueueConsumer<W> {
     worker: Arc<W>,
     concurrency: NonZeroUsize,

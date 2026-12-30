@@ -95,7 +95,11 @@ impl TokenScopeConfig {
         }
         if let Some(fine) = &mut self.fine_grained {
             fine.selected_resources.sort_unstable();
-            for permissions in fine.resource_permissions.values_mut().chain(fine.org_permissions.values_mut()) {
+            for permissions in fine
+                .resource_permissions
+                .values_mut()
+                .chain(fine.org_permissions.values_mut())
+            {
                 permissions.sort_unstable();
             }
         }

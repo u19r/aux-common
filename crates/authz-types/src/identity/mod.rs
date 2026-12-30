@@ -21,7 +21,9 @@ pub use constants::{
 pub use jwt_context::{GroupMembership, JwtContext, OrgMembership, RoleAssignment, RoleScope};
 pub use session_context::SessionContext;
 pub use token_context::{TokenContext, TokenSubjectBinding};
-pub use token_scope::{FineGrainedScopes, ResourceSelection, StoredTokenScope, TokenScopeConfig, TokenScopeType};
+pub use token_scope::{
+    FineGrainedScopes, ResourceSelection, StoredTokenScope, TokenScopeConfig, TokenScopeType,
+};
 
 #[cfg(test)]
 mod access_assignment_tests;

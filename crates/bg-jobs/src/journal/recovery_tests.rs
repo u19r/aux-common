@@ -35,7 +35,11 @@ pub(super) fn command(id: u128, key: &[u8], value: &'static [u8]) -> StoreTransa
     .unwrap()
 }
 
-pub(super) fn reserve(engine: &crate::JobSystem<FakeStore>, index: u8, input: &StoreTransaction) -> Slot {
+pub(super) fn reserve(
+    engine: &crate::JobSystem<FakeStore>,
+    index: u8,
+    input: &StoreTransaction,
+) -> Slot {
     let vacant = block_on(engine.load_commit_slot(index)).unwrap();
     block_on(engine.reserve_commit_input(
         &vacant,
@@ -473,9 +477,11 @@ fn given_recovery_input_exceeds_handler_payload_budget_when_driving_then_it_reco
     })
     .unwrap();
     let grace = super::constants::TAKEOVER_GRACE;
-    let first = block_on(replacement.drive(request.clone(), crate::Timestamp::ZERO, || {
-        crate::MonotonicDeadline::ZERO
-    }))
+    let first = block_on(
+        replacement.drive(request.clone(), crate::Timestamp::ZERO, || {
+            crate::MonotonicDeadline::ZERO
+        }),
+    )
     .unwrap();
     let after_grace = crate::Timestamp::ZERO.checked_add(grace).unwrap();
     assert_eq!(

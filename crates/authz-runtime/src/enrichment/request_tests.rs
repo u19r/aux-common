@@ -478,8 +478,7 @@ fn given_a_person_in_many_organizations_when_enriching_then_only_the_resources_o
 }
 
 #[test]
-fn given_a_resource_org_when_only_a_token_claim_matches_then_the_user_has_no_org()
- {
+fn given_a_resource_org_when_only_a_token_claim_matches_then_the_user_has_no_org() {
     // Given a complete token role in org_1 and a resource that names org_1
     // only through its relationships.
     let subject = Subject::user(SUBJECT_ID);
@@ -505,7 +504,10 @@ fn given_a_resource_org_when_only_a_token_claim_matches_then_the_user_has_no_org
     .expect("fresh snapshots");
 
     // Then the relationship establishes only the resource's organization.
-    assert_eq!(enriched.request.resource.properties, Some(json!({"org_id": "org_1"})));
+    assert_eq!(
+        enriched.request.resource.properties,
+        Some(json!({"org_id": "org_1"}))
+    );
     assert_eq!(enriched.request.subject.properties, Some(json!({})));
     assert!(enriched.subject_parents.is_empty());
 }

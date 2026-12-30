@@ -57,7 +57,9 @@ impl<S: JobStore> JobSystem<S> {
         let Some(grace) = first.progress.takeover_after else {
             return Ok(first.progress.recovered);
         };
-        self.sleep(grace).map_err(JobSystemError::WakeScheduler)?.await;
+        self.sleep(grace)
+            .map_err(JobSystemError::WakeScheduler)?
+            .await;
         let mut budget = OperationBudget::new(maximum, self.clone_observer());
         let after_grace = started.checked_add(grace, "commit takeover grace")?;
         let second = self
@@ -265,7 +267,10 @@ impl<E> RecoveryScan<E> {
         match result {
             Ok(RecoveryStep::Skipped) => {}
             Ok(RecoveryStep::Waiting(delay)) => {
-                let next = self.progress.takeover_after.map_or(delay, |at| at.min(delay));
+                let next = self
+                    .progress
+                    .takeover_after
+                    .map_or(delay, |at| at.min(delay));
                 self.progress.takeover_after = Some(next);
             }
             Ok(RecoveryStep::Recovered) => self.progress.recovered += 1,

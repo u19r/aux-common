@@ -75,7 +75,12 @@ pub(crate) fn covering_roles_for_request(
     for grant in assignments.iter().filter(|grant| grant.is_active_at(now)) {
         has_own_assignment |= grant.role_id == subject.id;
         if !assignment_belongs_to_subject(grant, subject, parents)
-            || !role_assignment_covers_resource(grant, &resource.resource_type, &resource.id, organization)
+            || !role_assignment_covers_resource(
+                grant,
+                &resource.resource_type,
+                &resource.id,
+                organization,
+            )
         {
             continue;
         }

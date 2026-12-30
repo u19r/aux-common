@@ -244,7 +244,7 @@ fn given_work_becomes_due_at_the_claim_limit_when_driving_then_the_wake_is_immed
 
 #[test]
 fn given_a_handler_finishes_after_the_drive_deadline_when_its_lease_lives_then_its_outcome_is_written()
-{
+ {
     let nanos = Arc::new(AtomicU64::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
     let system = handler_system(

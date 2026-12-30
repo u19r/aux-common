@@ -29,6 +29,43 @@ The crate supports both plain TTL cache usage and fetching cache usage that can 
 
 Fetching mode uses a cache-aside flow where misses trigger async fetch, and successful values are inserted with fresh timestamps. This workflow intentionally decouples fetch logic from storage internals.
 
+### Reads after a change
+
+For values that must sometimes be current, use `Observed<T>` and capture the
+process-local instant **before** reading the authoritative source. The ordinary
+TTL path stays available. A read with a minimum joins an existing load, checks
+the returned observation and can start one replacement if that load was too
+old. Only the leader replacing a live value takes an additional permit. Callers
+supply the cutoff, deadline and admission policy.
+
+```rust
+use std::time::Instant;
+use lru_ttl_cache::{CacheConfig, FetchingLruTtlCache, Observed, arc_fetch_fn};
+
+async fn read_balance() -> Result<u64, &'static str> { Ok(42) }
+
+async fn check() {
+    let cache = FetchingLruTtlCache::new(CacheConfig::new().with_fetch(arc_fetch_fn(
+        |_: u64| async {
+            let started = Instant::now();
+            let balance = read_balance().await?;
+            Ok::<_, &'static str>(Some(Observed::from_read(balance, started)))
+        },
+    )));
+    cache.insert(1, Observed::undated(10));
+    let cutoff = Instant::now();
+    let read = cache.get_or_fetch_since(&1, cutoff, || Ok(())).await;
+    assert_eq!(read.unwrap().into_value(), 42);
+}
+```
+
+A missing source record can be confirmed with `Some(Observed::from_read(None, start))`.
+An outer `None` removes the value and never proves absence for a minimum.
+`SinceError` distinguishes a source failure, a denied refresh and a result
+without sufficient evidence. A source error never serves an old value to the
+requesting caller. Use `insert_if` when a delayed explicit insert might replace
+a more recent revision. Its comparator runs under the cache lock.
+
 ### Background Refresh-on-Read
 
 When refresh TTL is configured, stale-but-not-expired entries can be served immediately while a background refresh task updates the value. This preserves low-latency reads while keeping data fresh.

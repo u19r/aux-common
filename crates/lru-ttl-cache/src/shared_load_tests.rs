@@ -210,3 +210,20 @@ async fn given_saturated_hot_key_waiters_when_another_key_arrives_then_reserved_
     ));
     assert_eq!(probe.stats().subscribers, 0);
 }
+
+#[tokio::test]
+async fn given_a_private_refusal_when_a_follower_waits_then_it_can_lead_without_that_error() {
+    let shared = SharedLoad::<u64, u64, &'static str>::new(1, 1);
+    let gate = Semaphore::new(0);
+    let mut leader = Box::pin(shared.fetch_admitted(&1, || async {
+        gate.acquire().await.unwrap().forget();
+        Err("private quota")
+    }));
+    assert!(futures_util::poll!(&mut leader).is_pending());
+    let mut follower = Box::pin(shared.fetch(&1, || async { Ok(2) }));
+    assert!(futures_util::poll!(&mut follower).is_pending());
+    gate.add_permits(1);
+    assert_eq!(leader.await.unwrap(), Err("private quota"));
+    assert!(matches!(follower.await, Err(SharedLoadError::Cancelled)));
+    assert_eq!(shared.fetch(&1, || async { Ok(3) }).await.unwrap(), 3);
+}

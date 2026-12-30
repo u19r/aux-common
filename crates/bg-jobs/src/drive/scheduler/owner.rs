@@ -71,8 +71,7 @@ fn remove_undiscovered_candidates<S: JobStore>(
     let stale_ids: Vec<_> = owner
         .candidate_ids()
         .filter(|job_id| {
-            !known.contains(job_id)
-                && owner_candidate_is_selected(system, request, owner, *job_id)
+            !known.contains(job_id) && owner_candidate_is_selected(system, request, owner, *job_id)
         })
         .collect();
     for job_id in stale_ids {

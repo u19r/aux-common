@@ -225,7 +225,10 @@ impl RequestObservation {
         if duration_ms <= threshold_ms {
             return;
         }
-        let path = &self.operation_name[self.method.len() + 1..];
+        let path = self
+            .operation_name
+            .get(self.method.len() + 1..)
+            .unwrap_or(UNMATCHED_OPERATION);
         tracing::warn!(target: "http.request", feature = "http",
             request_id = self.request_id(), client_request_id,
             trace_id = %trace_context.trace_id,

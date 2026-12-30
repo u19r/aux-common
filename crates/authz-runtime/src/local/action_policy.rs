@@ -1,5 +1,8 @@
 use authz_cedar::PUBLIC_READ_ACTION;
-use authz_types::{Action, DecisionContext, DenySource, EvaluationRequest, EvaluationResponse, Role, Scope, SessionContext, TokenContext};
+use authz_types::{
+    Action, DecisionContext, DenySource, EvaluationRequest, EvaluationResponse, Role, Scope,
+    SessionContext, TokenContext,
+};
 use jiff::Timestamp;
 use serde_json::Value;
 
@@ -95,7 +98,10 @@ pub(crate) struct BatchActionPreparation<'runtime, 'request> {
 }
 
 impl<'runtime, 'request> BatchActionPreparation<'runtime, 'request> {
-    pub(crate) fn prepare<'action>(&self, action: &'action Action) -> PreparedBatchAction<'action, 'runtime> {
+    pub(crate) fn prepare<'action>(
+        &self,
+        action: &'action Action,
+    ) -> PreparedBatchAction<'action, 'runtime> {
         let attribution = self.attribution;
         let descriptor = attribution
             .runtime

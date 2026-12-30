@@ -312,7 +312,8 @@ fn given_pending_publication_when_bounded_claim_expires_then_no_handler_authorit
 }
 
 #[test]
-fn given_acknowledged_remote_claim_when_short_drive_stops_then_the_claim_is_given_back_unexecuted() {
+fn given_acknowledged_remote_claim_when_short_drive_stops_then_the_claim_is_given_back_unexecuted()
+{
     let destination = Destination::default();
     let profile = TestProfile::new();
     let engine = publishing_system(

@@ -417,9 +417,7 @@ fn given_workers_that_block_their_threads_when_all_of_them_do_then_the_consumer_
     let health = consumer.health();
     let running = runtime.spawn(consumer.run_until_shutdown(receiver));
     // The clock of the health is this one; no real minutes pass.
-    let is_stuck_after = |time| {
-        health.stuck_workers_at(tokio::time::Instant::now() + time)
-    };
+    let is_stuck_after = |time| health.stuck_workers_at(tokio::time::Instant::now() + time);
     std::thread::sleep(Duration::from_secs(2));
     let within_limit = is_stuck_after(LIMIT);
     let past_limit = is_stuck_after(LIMIT + Duration::from_secs(31));
@@ -430,5 +428,9 @@ fn given_workers_that_block_their_threads_when_all_of_them_do_then_the_consumer_
     shutdown.send(true).unwrap();
     runtime.block_on(running).unwrap().unwrap();
     assert_eq!((within_limit, past_limit), (0, 2));
-    assert_eq!(is_stuck_after(LIMIT * 10), 0, "a stopped worker is not stuck");
+    assert_eq!(
+        is_stuck_after(LIMIT * 10),
+        0,
+        "a stopped worker is not stuck"
+    );
 }

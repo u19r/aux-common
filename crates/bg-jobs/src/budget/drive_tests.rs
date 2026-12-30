@@ -698,7 +698,7 @@ fn given_two_drives_at_the_same_owner_version_when_one_reservation_conflicts_the
 
 #[test]
 fn given_a_deadline_before_a_completion_when_drive_applies_results_then_the_completion_is_applied()
- {
+{
     let report = crate::drive::apply_buffered_results_for_test();
 
     assert_eq!(report.stop_reason, DriveStopReason::Deadline);

@@ -2253,3 +2253,31 @@ async fn given_background_refresh_and_stale_reader_when_source_fails_then_they_s
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(cache.stats().active_loads, 0);
 }
+
+#[tokio::test]
+async fn given_a_stamped_value_when_either_hit_path_runs_then_no_allocation_or_refresh_occurs() {
+    use std::time::Instant;
+
+    use crate::{LoadUnavailable, Observed};
+
+    let minimum = Instant::now();
+    let cache =
+        FetchingLruTtlCache::new(CacheConfig::new().with_fetch(arc_fetch_fn(|_: u32| async {
+            Err::<Option<Observed<u32>>, _>(LoadUnavailable::Full)
+        })));
+    cache.insert(1, Observed::from_read(2, minimum));
+    let allocations = count_test_thread_allocations(|| {
+        for _ in 0..100 {
+            let read =
+                cache.get_or_fetch_since(&1, minimum, || Err::<(), _>(LoadUnavailable::Full));
+            let result = futures_util::FutureExt::now_or_never(read)
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.into_value(), 2);
+            let ordinary = futures_util::FutureExt::now_or_never(cache.get_or_fetch(&1));
+            assert_eq!(ordinary.unwrap().unwrap().unwrap().into_value(), 2);
+        }
+    });
+    assert_eq!(allocations, 0);
+    assert_eq!(cache.stats().hits, 200);
+}

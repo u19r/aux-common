@@ -21,9 +21,7 @@ impl OperationBudget {
     pub(crate) fn split_recovery_share(&self) -> Self {
         let one_command = crate::journal::COMMIT_WORST_CASE_STORE_OPERATIONS.saturating_add(1);
         Self {
-            remaining: (self.remaining / 2)
-                .max(one_command)
-                .min(self.remaining),
+            remaining: (self.remaining / 2).max(one_command).min(self.remaining),
             observer: std::sync::Arc::clone(&self.observer),
         }
     }

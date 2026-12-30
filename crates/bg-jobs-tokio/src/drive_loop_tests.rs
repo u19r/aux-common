@@ -7,10 +7,10 @@ use std::{
 };
 
 use bg_jobs::{
-    DriveBudget, DriveBudgetInput, EffectMode, EnqueueOptions, ExecutionContext,
-    FairnessClass, FairnessPolicy, HandlerFuture, JobCatalog, JobHandle, JobHandler, JobKind,
-    JobOutcome, JobSpec, Namespace, OutcomeCode, OwnerId, QueueName, QueueSelection, RetryPreset,
-    RetrySelection, Timestamp,
+    DriveBudget, DriveBudgetInput, EffectMode, EnqueueOptions, ExecutionContext, FairnessClass,
+    FairnessPolicy, HandlerFuture, JobCatalog, JobHandle, JobHandler, JobKind, JobOutcome, JobSpec,
+    Namespace, OutcomeCode, OwnerId, QueueName, QueueSelection, RetryPreset, RetrySelection,
+    Timestamp,
     store::{
         CommitOutcome, JobStore, RangePage, RangeRequest, StoreCapabilities, StoreKey,
         StoreTransaction,
@@ -174,7 +174,8 @@ fn budget() -> DriveBudget {
 }
 
 #[tokio::test(start_paused = true)]
-async fn given_a_store_that_fails_panics_or_hangs_when_it_answers_again_then_the_loop_still_works() {
+async fn given_a_store_that_fails_panics_or_hangs_when_it_answers_again_then_the_loop_still_works()
+{
     for fault in [FAILS, PANICS, HANGS] {
         let host = Host::new(WORKS, false);
         host.enqueue().await;
@@ -229,7 +230,8 @@ async fn given_a_loop_whose_task_is_aborted_when_asked_then_it_is_stopped() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn given_no_drive_progress_within_the_limit_when_asked_then_the_loop_is_stuck_until_it_moves() {
+async fn given_no_drive_progress_within_the_limit_when_asked_then_the_loop_is_stuck_until_it_moves()
+{
     let limit = Duration::from_secs(95);
     let health = LoopHealth::new(limit);
     let running = health.start();

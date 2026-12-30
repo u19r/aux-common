@@ -42,12 +42,9 @@ fn given_resource_is_principal_parent_when_evaluating_then_its_ancestors_are_pre
         parent_type: "org".into(),
         parent_id: "team".into(),
     };
-    let prepared = prepare_evaluation_owned_with_trusted_parents(
-        request,
-        &[repository],
-        &[organization],
-    )
-    .unwrap();
+    let prepared =
+        prepare_evaluation_owned_with_trusted_parents(request, &[repository], &[organization])
+            .unwrap();
     let policies = PolicySet::from_str(
         r#"permit(principal, action, resource) when { principal in resource && resource in Authz::Org::"team" };"#,
     )

@@ -1,8 +1,6 @@
 //! A running host starts its dead controllers again, without a process start.
 
-use super::constants::{
-    CONTROLLER_CHECK_INTERVAL, CONTROLLERS_PER_READ, RESTART_STORE_OPERATIONS,
-};
+use super::constants::{CONTROLLER_CHECK_INTERVAL, CONTROLLERS_PER_READ, RESTART_STORE_OPERATIONS};
 use crate::{
     budget::OperationBudget,
     codec::decode_job_record,

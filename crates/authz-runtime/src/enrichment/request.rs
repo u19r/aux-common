@@ -318,7 +318,10 @@ fn set_subject_org_ids(parents: &[ParentRef], resource_properties: &Value, prope
                 .any(|parent| is_org_parent(parent) && parent.id == **org_id)
         });
     match shared_org {
-        Some(org_id) => map.insert("org_ids".to_string(), Value::Array(vec![Value::String(org_id.to_owned())])),
+        Some(org_id) => map.insert(
+            "org_ids".to_string(),
+            Value::Array(vec![Value::String(org_id.to_owned())]),
+        ),
         None => map.remove("org_ids"),
     };
 }

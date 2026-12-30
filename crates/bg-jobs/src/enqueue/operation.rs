@@ -226,10 +226,7 @@ async fn enqueue_validated<S: JobStore>(
             )?;
             if let Some(catalog) = &request.catalog {
                 catalog
-                    .confirm_existing(
-                        system,
-                        crate::store::Check::Value(job_key, encoded.clone()),
-                    )
+                    .confirm_existing(system, crate::store::Check::Value(job_key, encoded.clone()))
                     .await?;
             }
             request.restart_if_dead(system, &encoded, result).await

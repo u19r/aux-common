@@ -9,7 +9,8 @@ use serde_json::{Map, Value};
 use super::{EvaluationPurpose, credential_limits::token_is_subject_credential};
 use crate::{
     AuthzRuntimeError, AuthzRuntimeResult, EffectiveRoleAssignment, EvaluationRuntime,
-    PermissionBits, RoleBits, evaluation::{epoch_seconds, token_is_expired_at},
+    PermissionBits, RoleBits,
+    evaluation::{epoch_seconds, token_is_expired_at},
 };
 
 #[cfg(test)]

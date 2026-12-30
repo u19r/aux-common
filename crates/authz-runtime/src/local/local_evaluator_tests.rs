@@ -604,18 +604,37 @@ fn given_a_token_role_without_a_stored_grant_when_resolving_permissions_then_no_
     let input = reader_input("read", 1);
     let subject = &input.request.subject;
     for roles_complete in [false, true] {
-        let mut claims = JwtContext::complete(Vec::new(), Vec::new(), vec![RoleAssignment {
-            role_id: "reader".into(),
-            scope: RoleScope::Global,
-        }]);
-        claims.roles_complete = roles_complete;
-        let trusted = TrustedAuthorizationContext::from_validated_parts(subject, Some(claims), None, None);
-        let scoped = permissions_for_request_bits(
-            &runtime, &[], &input.request, &trusted, subject, &[], Timestamp::now(),
+        let mut claims = JwtContext::complete(
+            Vec::new(),
+            Vec::new(),
+            vec![RoleAssignment {
+                role_id: "reader".into(),
+                scope: RoleScope::Global,
+            }],
         );
-        assert_eq!(action_policy_decision_bits(
-            &runtime, "document", "read", &scoped.permissions, &scoped.candidate_roles, true,
-        ), ActionPolicyDecision::NoPolicyAllow);
+        claims.roles_complete = roles_complete;
+        let trusted =
+            TrustedAuthorizationContext::from_validated_parts(subject, Some(claims), None, None);
+        let scoped = permissions_for_request_bits(
+            &runtime,
+            &[],
+            &input.request,
+            &trusted,
+            subject,
+            &[],
+            Timestamp::now(),
+        );
+        assert_eq!(
+            action_policy_decision_bits(
+                &runtime,
+                "document",
+                "read",
+                &scoped.permissions,
+                &scoped.candidate_roles,
+                true,
+            ),
+            ActionPolicyDecision::NoPolicyAllow
+        );
     }
 }
 
@@ -677,7 +696,10 @@ fn given_a_complete_token_when_a_temporary_group_grant_ends_then_the_same_token_
     let evaluator = LocalAuthzEvaluator::new(runtime_with_read_role());
     let mut input = reader_input("read", 1);
     let expiry = Timestamp::from_second(1_000).expect("expiry");
-    let claim = RoleAssignment { role_id: "reader".into(), scope: RoleScope::Global };
+    let claim = RoleAssignment {
+        role_id: "reader".into(),
+        scope: RoleScope::Global,
+    };
     input.trusted_context = TrustedAuthorizationContext::from_validated_parts(
         &input.request.subject,
         Some(JwtContext::complete(Vec::new(), Vec::new(), vec![claim])),
@@ -691,8 +713,18 @@ fn given_a_complete_token_when_a_temporary_group_grant_ends_then_the_same_token_
     }];
 
     let before = expiry - jiff::SignedDuration::from_secs(1);
-    assert!(evaluator.evaluate_at(input.clone(), before).unwrap().decision);
-    assert!(!evaluator.evaluate_at(input.clone(), expiry).unwrap().decision);
+    assert!(
+        evaluator
+            .evaluate_at(input.clone(), before)
+            .unwrap()
+            .decision
+    );
+    assert!(
+        !evaluator
+            .evaluate_at(input.clone(), expiry)
+            .unwrap()
+            .decision
+    );
 
     input.subject_access.assignments.clear();
     let revoked = evaluator.evaluate_at(input, before).unwrap();
@@ -4275,17 +4307,32 @@ fn given_a_trusted_token_when_the_snapshot_has_no_roles_then_no_claim_scope_can_
     let now = Timestamp::from_second(1_000).expect("timestamp");
     for scope in [
         RoleScope::Global,
-        RoleScope::Org { org_id: "org_1".into() },
-        RoleScope::Org { org_id: "org_2".into() },
-        RoleScope::Resource { resource_type: "document".into(), resource_id: "doc_1".into() },
-        RoleScope::Resource { resource_type: "document".into(), resource_id: "doc_2".into() },
-        RoleScope::Group { group_id: "group_1".into() },
+        RoleScope::Org {
+            org_id: "org_1".into(),
+        },
+        RoleScope::Org {
+            org_id: "org_2".into(),
+        },
+        RoleScope::Resource {
+            resource_type: "document".into(),
+            resource_id: "doc_1".into(),
+        },
+        RoleScope::Resource {
+            resource_type: "document".into(),
+            resource_id: "doc_2".into(),
+        },
+        RoleScope::Group {
+            group_id: "group_1".into(),
+        },
     ] {
         let mut input = reader_input("read", 1);
         input.subject_access.assignments.clear();
         input.subject_access.subject_parents.clear();
         input.resource_access.properties = json!({"org_id": "org_1"});
-        let role = RoleAssignment { role_id: "reader".into(), scope: scope.clone() };
+        let role = RoleAssignment {
+            role_id: "reader".into(),
+            scope: scope.clone(),
+        };
         input.trusted_context = TrustedAuthorizationContext::from_validated_parts(
             &input.request.subject,
             Some(JwtContext::complete(Vec::new(), Vec::new(), vec![role])),
@@ -4294,7 +4341,11 @@ fn given_a_trusted_token_when_the_snapshot_has_no_roles_then_no_claim_scope_can_
         );
         let response = evaluator.evaluate_at(input, now).expect("evaluation");
         assert!(!response.decision, "{scope:?}");
-        assert_eq!(response.context.unwrap().candidate_roles, Some(vec![]), "{scope:?}");
+        assert_eq!(
+            response.context.unwrap().candidate_roles,
+            Some(vec![]),
+            "{scope:?}"
+        );
     }
 }
 
